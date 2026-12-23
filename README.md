@@ -1,10 +1,6 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # WabooCast
 
 Permite castear archivos multimedia a AndroidTV.
-
-Created in [T3 Code](https://t3.codes).
 
 ## Project layout
 
