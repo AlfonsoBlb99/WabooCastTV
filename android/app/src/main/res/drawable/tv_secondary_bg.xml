@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape>
+            <solid android:color="#D6DCFF" />
+            <stroke android:width="4dp" android:color="@color/blue" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+    <item android:state_focused="true">
+        <shape>
+            <solid android:color="@android:color/white" />
+            <stroke android:width="4dp" android:color="@color/blue" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/waiting_url_box_bg" />
+</selector>
