@@ -1,3 +1,72 @@
+# Rust
+target/
+*.rs.bk
+*.pdb
+
+# Android and Gradle (keep gradle/wrapper/ and the launcher scripts)
+.gradle/
+.gradle-bootstrap/
+gradle-*-bin.zip
+gradle-*-all.zip
+.kotlin/
+/android/**/build/
+.cxx/
+.externalNativeBuild/
+captures/
+*.apk
+*.aab
+*.apks
+*.iml
+local.properties
+
+# Downloaded dependencies, caches and test output
+node_modules/
+.cache/
+__pycache__/
+*.py[cod]
+coverage/
+*.log
+
+# Local configuration, credentials and signing keys
+.env
+.env.*
+!.env.example
+!.env.sample
+*.local
+*.local.properties
+key.properties
+keystore.properties
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+credentials.json
+credentials.toml
+secrets.json
+secrets.properties
+google-services.json
+service-account*.json
+series_prefs.json
+
+# Local Kanvas workspace and its agent instructions
+/kanvas.json
+/AGENTS.md
+/.agents/skills/kanvas/
+/.claude/skills/kanvas/
+/.claude/settings.local.json
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
 .gradle
 **/build/
 !**/src/**/build/

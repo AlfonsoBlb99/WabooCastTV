@@ -1,0 +1,427 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/waiting_canvas_bg">
+
+    <!-- Pairing Screen -->
+    <LinearLayout
+        android:id="@+id/pairingContainer"
+        android:layout_width="560dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/waiting_card_bg"
+        android:elevation="12dp"
+        android:orientation="vertical"
+        android:paddingBottom="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="84dp"
+            android:background="@drawable/waiting_hero_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="28dp"
+            android:paddingEnd="28dp">
+
+            <ImageView style="@style/BrandBadge" android:src="@drawable/waboo_icon" />
+
+            <TextView
+                style="@style/BrandName"
+                android:layout_marginStart="14dp" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/FormLabel"
+            android:layout_marginTop="14dp"
+            android:letterSpacing="-0.035"
+            android:text="@string/pairing_title"
+            android:textSize="24sp" />
+
+        <TextView
+            style="@style/FormLabel"
+            android:layout_marginTop="2dp"
+            android:layout_marginBottom="12dp"
+            android:text="@string/pairing_subtitle"
+            android:textColor="@color/muted"
+            android:textStyle="normal" />
+
+        <TextView
+            style="@style/FormLabel"
+            android:labelFor="@+id/serverInput"
+            android:text="@string/server_label" />
+
+        <EditText
+            android:id="@+id/serverInput"
+            style="@style/FormControl"
+            android:layout_marginBottom="10dp"
+            android:hint="@string/server_hint"
+            android:imeOptions="actionNext"
+            android:inputType="textUri"
+            android:nextFocusDown="@+id/pinInput"
+            android:singleLine="true" />
+
+        <TextView
+            style="@style/FormLabel"
+            android:labelFor="@+id/pinInput"
+            android:text="@string/pin_label" />
+
+        <EditText
+            android:id="@+id/pinInput"
+            style="@style/FormControl"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:hint="@string/pin_hint"
+            android:imeOptions="actionDone"
+            android:inputType="number"
+            android:letterSpacing="0.28"
+            android:maxLength="6"
+            android:nextFocusUp="@+id/serverInput"
+            android:nextFocusDown="@+id/connectButton"
+            android:singleLine="true"
+            android:textColor="@color/blue"
+            android:textSize="24sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/connectButton"
+            style="@style/FormControl"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/tv_button_bg"
+            android:nextFocusUp="@+id/pinInput"
+            android:nextFocusDown="@+id/discoverButton"
+            android:text="@string/connect_button"
+            android:textColor="@android:color/white"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/discoverButton"
+            style="@style/FormControl"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/tv_secondary_bg"
+            android:nextFocusUp="@+id/connectButton"
+            android:text="@string/discover_button"
+            android:textColor="@color/blue"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/statusText"
+            style="@style/FormLabel"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:minHeight="38dp"
+            android:textColor="@color/muted"
+            android:textStyle="normal" />
+    </LinearLayout>
+
+    <!-- Player Screen -->
+    <FrameLayout
+        android:id="@+id/playerContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:visibility="gone">
+
+        <androidx.media3.ui.PlayerView
+            android:id="@+id/playerView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            app:keep_content_on_player_reset="false"
+            app:resize_mode="fit"
+            app:show_buffering="when_playing"
+            app:use_controller="false" />
+
+        <!-- TV Remote Controls HUD (Web UI floating surface-card) -->
+        <FrameLayout
+            android:id="@+id/playerControlsOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:background="@drawable/tv_hud_scrim"
+            android:paddingStart="44dp"
+            android:paddingTop="48dp"
+            android:paddingEnd="44dp"
+            android:paddingBottom="24dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/tv_hud_card_bg"
+                android:elevation="12dp"
+                android:orientation="vertical"
+                android:paddingStart="24dp"
+                android:paddingTop="18dp"
+                android:paddingEnd="24dp"
+                android:paddingBottom="18dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/controlsTitle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:letterSpacing="-0.025"
+                        android:maxLines="1"
+                        android:textColor="@color/ink"
+                        android:textSize="20sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/controlsTime"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="16dp"
+                        android:fontFamily="monospace"
+                        android:textColor="@color/muted"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <ProgressBar
+                    android:id="@+id/controlsProgress"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="8dp"
+                    android:layout_marginTop="12dp"
+                    android:layout_marginBottom="16dp"
+                    android:max="1000"
+                    android:progress="0"
+                    android:progressDrawable="@drawable/tv_timeline" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnPrev"
+                        style="@style/HudButton"
+                        android:nextFocusRight="@+id/btnRewind"
+                        android:text="@string/ctrl_prev" />
+
+                    <Button
+                        android:id="@+id/btnRewind"
+                        style="@style/HudButton"
+                        android:nextFocusLeft="@+id/btnPrev"
+                        android:nextFocusRight="@+id/btnPlayPause"
+                        android:text="@string/ctrl_rewind" />
+
+                    <ImageButton
+                        android:id="@+id/btnPlayPause"
+                        android:layout_width="64dp"
+                        android:layout_height="64dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_marginEnd="12dp"
+                        android:background="@drawable/tv_play_bg"
+                        android:contentDescription="@string/ctrl_pause"
+                        android:elevation="4dp"
+                        android:focusable="true"
+                        android:nextFocusLeft="@+id/btnRewind"
+                        android:nextFocusRight="@+id/btnForward"
+                        android:src="@drawable/ic_pause" />
+
+                    <Button
+                        android:id="@+id/btnForward"
+                        style="@style/HudButton"
+                        android:nextFocusLeft="@+id/btnPlayPause"
+                        android:nextFocusRight="@+id/btnNext"
+                        android:text="@string/ctrl_forward" />
+
+                    <Button
+                        android:id="@+id/btnNext"
+                        style="@style/HudButton"
+                        android:layout_marginEnd="16dp"
+                        android:nextFocusLeft="@+id/btnForward"
+                        android:nextFocusRight="@+id/btnAudio"
+                        android:text="@string/ctrl_next" />
+
+                    <View
+                        android:layout_width="1dp"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="@color/line" />
+
+                    <Button
+                        android:id="@+id/btnAudio"
+                        style="@style/HudButton.Utility"
+                        android:nextFocusLeft="@+id/btnNext"
+                        android:nextFocusRight="@+id/btnSubtitles"
+                        android:text="@string/ctrl_audio" />
+
+                    <Button
+                        android:id="@+id/btnSubtitles"
+                        style="@style/HudButton.Utility"
+                        android:layout_marginEnd="0dp"
+                        android:nextFocusLeft="@+id/btnAudio"
+                        android:text="@string/ctrl_subtitles" />
+                </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Netflix-style floating Skip Intro overlay -->
+        <Button
+            android:id="@+id/btnSkipIntro"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="44dp"
+            android:layout_marginBottom="44dp"
+            android:background="@drawable/tv_skip_intro_bg"
+            android:elevation="14dp"
+            android:focusable="true"
+            android:minHeight="48dp"
+            android:paddingStart="24dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="12dp"
+            android:text="@string/ctrl_skip_intro"
+            android:textAllCaps="false"
+            android:textColor="@color/tv_skip_intro_text"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <!-- Empty Queue Waiting Screen (Web UI design) -->
+        <FrameLayout
+            android:id="@+id/waitingOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/waiting_canvas_bg"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="560dp"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:background="@drawable/waiting_card_bg"
+                android:elevation="12dp"
+                android:orientation="vertical">
+
+                <!-- Signature light-projection hero header -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/waiting_hero_bg"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="28dp"
+                    android:paddingTop="22dp"
+                    android:paddingEnd="28dp"
+                    android:paddingBottom="22dp">
+
+                    <ImageView style="@style/BrandBadge" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="14dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView style="@style/BrandName" />
+
+                        <TextView
+                            android:id="@+id/waitingStatusLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:drawableStart="@drawable/waiting_status_dot"
+                            android:drawablePadding="8dp"
+                            android:text="@string/waiting_connected_label"
+                            android:textColor="@color/tint"
+                            android:textSize="15sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Card body -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="28dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:letterSpacing="-0.035"
+                        android:text="@string/waiting_title"
+                        android:textColor="@color/ink"
+                        android:textSize="24sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:lineSpacingExtra="3dp"
+                        android:text="@string/waiting_subtitle"
+                        android:textColor="@color/muted"
+                        android:textSize="16sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="20dp"
+                        android:background="@drawable/waiting_url_box_bg"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/waiting_remote_label"
+                            android:textColor="@color/muted"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/waitingServerUrl"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:fontFamily="monospace"
+                            android:textColor="@color/blue"
+                            android:textSize="20sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="18dp"
+                        android:text="@string/waiting_back_hint"
+                        android:textColor="@color/muted"
+                        android:textSize="15sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/playerStatusBanner"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|start"
+            android:layout_margin="32dp"
+            android:background="@drawable/tv_banner_bg"
+            android:elevation="8dp"
+            android:paddingStart="18dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="10dp"
+            android:textColor="@color/ink"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+    </FrameLayout>
+
+</FrameLayout>

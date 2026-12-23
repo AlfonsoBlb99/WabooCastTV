@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WabooCastTV" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">#F1F3FA</item>
+        <item name="android:colorAccent">@color/blue</item>
+        <item name="android:alertDialogTheme">@style/TrackDialog</item>
+    </style>
+
+    <style name="TrackDialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/waiting_card_bg</item>
+        <item name="android:colorAccent">@color/blue</item>
+        <item name="android:textColorPrimary">@color/ink</item>
+        <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:colorControlHighlight">#402F3DBA</item>
+        <item name="android:listViewStyle">@style/TrackList</item>
+    </style>
+
+    <style name="TrackList" parent="@android:style/Widget.Material.Light.ListView">
+        <item name="android:listSelector">@drawable/tv_input_bg</item>
+    </style>
+
+    <style name="BrandBadge">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:background">@drawable/waiting_brand_badge_bg</item>
+        <item name="android:src">@drawable/waboo_waiting</item>
+        <item name="android:padding">0dp</item>
+        <item name="android:contentDescription">@null</item>
+    </style>
+
+    <style name="BrandName">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:letterSpacing">-0.04</item>
+        <item name="android:text">@string/brand_name</item>
+        <item name="android:textColor">@android:color/white</item>
+        <item name="android:textSize">28sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="FormLabel">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginStart">28dp</item>
+        <item name="android:layout_marginEnd">28dp</item>
+        <item name="android:textColor">@color/ink</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="FormControl">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:layout_marginStart">28dp</item>
+        <item name="android:layout_marginEnd">28dp</item>
+        <item name="android:layout_marginTop">6dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:focusable">true</item>
+        <item name="android:background">@drawable/tv_input_bg</item>
+        <item name="android:textColor">@color/ink</item>
+        <item name="android:textColorHint">@color/muted</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <style name="HudButton">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:layout_marginEnd">8dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:minWidth">64dp</item>
+        <item name="android:focusable">true</item>
+        <item name="android:background">@drawable/tv_player_btn_bg</item>
+        <item name="android:textColor">@color/tv_hud_btn_text</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textAllCaps">false</item>
+    </style>
+
+    <style name="HudButton.Utility">
+        <item name="android:background">@drawable/tv_hud_utility_bg</item>
+        <item name="android:textColor">@color/tv_hud_btn_text</item>
+    </style>
+</resources>
