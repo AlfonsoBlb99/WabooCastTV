@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WabooCast TV</string>
+    <string name="brand_name">WabooCast</string>
+    <string name="pairing_title">Conecta tu Android TV</string>
+    <string name="pairing_subtitle">Usa el PIN que aparece en la consola de WabooCast en tu PC.</string>
+    <string name="server_label">Servidor (IP:puerto)</string>
+    <string name="server_hint">192.168.1.10:8080</string>
+    <string name="pin_label">PIN de emparejamiento (4 a 6 dígitos)</string>
+    <string name="pin_hint">000000</string>
+    <string name="connect_button">Conectar</string>
+    <string name="discover_button">Buscar servidor automáticamente</string>
+    <string name="discovering_status">Buscando servidor WabooCast en la red local…</string>
+    <string name="server_found_status">Servidor encontrado: %1$s</string>
+    <string name="server_not_found_status">No se detectó servidor en red. Inicia el PC con --bind 0.0.0.0 o escribe la IP.</string>
+    <string name="connecting_status">Emparejando con el servidor…</string>
+    <string name="waiting_for_media">Conectado. Esperando contenido en la cola…</string>
+    <string name="waiting_title">Cola vacía</string>
+    <string name="waiting_subtitle">Abre el mando web en tu PC y añade vídeos o audio a la cola para empezar a reproducir.</string>
+    <string name="waiting_connected_label">Conectado al servidor</string>
+    <string name="waiting_connecting_label">Conectando con el servidor…</string>
+    <string name="waiting_remote_label">Mando web en el PC</string>
+    <string name="waiting_back_hint">Pulsa Atrás para cambiar de servidor</string>
+    <string name="disconnected_status">Conexión cerrada. Pulsa Atrás para volver a conectar.</string>
+    <string name="ctrl_prev">Anterior</string>
+    <string name="ctrl_rewind">−10 s</string>
+    <string name="ctrl_play">Reproducir</string>
+    <string name="ctrl_pause">Pausar</string>
+    <string name="ctrl_forward">+10 s</string>
+    <string name="ctrl_next">Siguiente</string>
+    <string name="ctrl_skip_chapter">Sig. cap.</string>
+    <string name="ctrl_skip_intro">Saltar intro</string>
+    <string name="ctrl_audio">Audio</string>
+    <string name="ctrl_subtitles">Subtítulos</string>
+    <string name="dialog_audio_title">Pista de audio</string>
+    <string name="dialog_subtitles_title">Subtítulos</string>
+    <string name="subtitles_off">Desactivados</string>
+</resources>
