@@ -25,6 +25,8 @@ node_modules/
 __pycache__/
 *.py[cod]
 coverage/
+/benchmarks/
+/docs/aceleracion-multimedia.md
 *.log
 
 # Local configuration, credentials and signing keys

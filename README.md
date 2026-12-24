@@ -8,6 +8,10 @@
 </h1>
 
 <p align="center">
+  <strong>Español</strong> · <a href="#english">English</a>
+</p>
+
+<p align="center">
   <strong>Tu biblioteca en el PC. La película en Android TV. El mando en el móvil.</strong>
 </p>
 
@@ -151,6 +155,7 @@ Películas/
 - Si el texto aparece medio segundo **antes** del diálogo, introduce `0.5` en **Desfase SRT** y pulsa **Ajustar**. Para adelantarlo medio segundo, usa `-0.5`.
 - Para mantener el idioma al pasar al siguiente episodio, elige **Idioma preferido al cambiar de vídeo** en el panel de subtítulos.
 - Si un ASS pierde sus estilos en la tele, activa **Burn-in** para integrar el texto en la imagen. El PC tendrá que convertir el vídeo.
+- Si reduces un vídeo 4K a 1080p con **Burn-in**, el servidor dibuja el texto a 1080p después de reducir la imagen.
 
 ### Watch Party
 
@@ -169,7 +174,14 @@ Comprueba primero si el servidor responde desde el propio PC.
 Invoke-RestMethod http://127.0.0.1:8080/health
 ```
 
-La respuesta incluye la versión, el número de archivos en cola (`files_loaded`) y el codificador elegido (`hw_encoder`).
+La respuesta incluye la versión, el número de archivos en cola (`files_loaded`) y el codificador elegido (`hw_encoder`). Mientras se detecta la GPU verás `detecting`. Ya puedes usar el panel y la reproducción directa. Si un vídeo necesita conversión, espera al resultado de la detección.
+
+<details>
+<summary><strong>Cómo se guardan los metadatos de la cola</strong></summary>
+
+WabooCast guarda localmente las rutas y los metadatos de hasta 2048 archivos en una caché de hasta 8 MiB. Si cambia el tamaño o la fecha de modificación, el servidor vuelve a analizar el archivo. Para borrar este historial, cierra el servidor y elimina `%LOCALAPPDATA%\WabooCast\media_probes.jsonl` en Windows o `~/.cache/waboocast/media_probes.jsonl` en los demás sistemas.
+
+</details>
 
 | Síntoma | Qué comprobar |
 | --- | --- |
@@ -238,7 +250,138 @@ node --test server/tests/watch-party.test.cjs
 
 ---
 
+<a id="english"></a>
+
+## English
+
+<p align="center">
+  <strong>Your library on PC. The movie on Android TV. The remote on your phone.</strong>
+</p>
+
+<p align="center">
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#playback">Playback</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#development">Development</a> ·
+  <a href="#inicio">Español</a>
+</p>
+
+WabooCast streams the videos and music stored on your computer to Android TV. Your PC serves the files over the local network, and the browser remote lets you pick the next episode, switch audio tracks, or adjust subtitles. With **Watch Party**, you can also watch in the browser, synchronized with the TV.
+
+<a id="getting-started"></a>
+
+### Your first movie
+
+If you already have the executable and the TV app installed, connect your PC and TV to the same network. If you are building from source, start with [Installation](#installation).
+
+1. **On your PC**, run `waboocast.exe`. On Windows it opens the [local web remote](http://127.0.0.1:8080/) and prints a 4–6 digit PIN in the console. Keep the console open.
+2. **On Android TV**, open **WabooCast TV** and press **Buscar servidor automáticamente** (auto-discover server). Enter the PIN and select **Conectar**.
+3. **In the web remote**, click **Elegir archivos en el PC** (choose files on PC). Pick one or more videos, select a title in the **Queue**, and press **Play**.
+4. **On your phone**, scan the **Mobile (QR)** code from the PC panel to pause or switch episodes without installing another app.
+
+> [!TIP]
+> Want to try it without a TV? Add a file to the queue and enable **Watch Party**. The browser acts as a local player while the TV is disconnected.
+
+> [!CAUTION]
+> The QR code includes the pairing PIN. Hide both before sharing a screenshot of the panel.
+
+<a id="installation"></a>
+
+### Building from source
+
+These commands use PowerShell on Windows.
+
+```powershell
+git clone --branch develop https://github.com/AlfonsoBlb99/WabooCastTV.git
+cd WabooCastTV
+```
+
+| Component | Requirements | Output |
+| --- | --- | --- |
+| Server and web remote | Rust with Cargo, C++ build tools, and Windows SDK | Single executable with embedded web UI |
+| Media probing and transcoding | `ffprobe` and `ffmpeg` on `PATH` | Track detection, thumbnails, and transcoding |
+| Android TV client | JDK 17 and Android SDK 34 | Debug APK for Android 6.0+ |
+| Web tests | Node.js with `node --test` | Watch Party sync tests |
+
+#### 1. Build the server
+
+```powershell
+Get-Command cargo, ffmpeg, ffprobe
+cargo build --release --locked
+.\target\release\waboocast.exe
+```
+
+Open [the local panel](http://127.0.0.1:8080/) if the browser does not launch automatically. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> in the console to stop the server.
+
+| Flag | Purpose |
+| --- | --- |
+| `-b`, `--bind` | Bind address (`0.0.0.0` on Windows, `127.0.0.1` elsewhere). |
+| `-p`, `--port` | HTTP port (default `8080`). |
+| `--pin` | Set a fixed 4–6 digit PIN (random if omitted). |
+| `--no-browser` | Do not open the browser automatically on Windows. |
+| `--help` | Show CLI help. |
+
+#### 2. Build and install the Android TV client
+
+Point Gradle to your SDK via `ANDROID_HOME` or `sdk.dir` in `android/local.properties`, then run:
+
+```powershell
+.\android\gradlew.bat -p android assembleDebug
+adb install -r .\android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+> [!IMPORTANT]
+> To connect from another device, use your PC's LAN IP (for example `192.168.1.10:8080`). `127.0.0.1` always points to the device where you type it.
+
+<a id="playback"></a>
+
+### Playback, subtitles, and Watch Party
+
+- **Direct play and hardware transcoding:** Compatible files stream directly. When transcoding is needed, WabooCast negotiates device video capabilities (`X-WabooCast-Video-Caps`), uses hardware H.264 encoders (NVIDIA NVENC, Intel QSV with full GPU decode/scale for 8-bit SDR H.264/HEVC/VP9/AV1, AMD AMF) with automatic fallback to `libx264`, caches unsupported QSV decoders, and applies HDR-to-SDR tone-mapping.
+- **Subtitles:** Place `.srt` or `.ass` files next to the video or drag them into the panel. Adjust timing with **SRT offset** (`0.5` delays by half a second; `-0.5` advances). Enable **Burn-in** to preserve complex ASS styling on TV.
+- **Watch Party:** Toggle **Watch Party** in the top bar to keep the browser synchronized with the TV. Mute the PC tab if both devices are in the same room.
+
+<a id="troubleshooting"></a>
+
+### Troubleshooting
+
+Check server health locally first:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+- **TV cannot find the PC:** Check `ipconfig` and enter the PC's IPv4 and port manually; verify UDP `45880` and mDNS `5353` on the local network.
+- **Phone cannot reach the panel:** Open `http://<pc-ip>:8080/health` on the phone and check guest-network isolation and firewall rules for TCP `8080`.
+- **Tailscale:** If a Tailscale IP is detected, the panel shows it and provides a dedicated QR code (**Mobile (QR) → Tailscale**).
+
+> [!WARNING]
+> The server uses plain HTTP. Keep it restricted to trusted devices on your LAN or private VPN (such as Tailscale) and do not expose it to the public Internet.
+
+<a id="development"></a>
+
+### Development and tests
+
+| Area | Files |
+| --- | --- |
+| Startup, HTTP routes, and auth | [main.rs](server/src/main.rs) · [auth.rs](server/src/auth.rs) |
+| Queue and playback sync | [queue.rs](server/src/queue.rs) · [playback.rs](server/src/playback.rs) · [websocket.rs](server/src/websocket.rs) |
+| Media probing, transcoding, and subtitles | [media.rs](server/src/media.rs) · [transcode.rs](server/src/transcode.rs) · [subtitles.rs](server/src/subtitles.rs) |
+| Web remote and Watch Party | [HTML](server/web/index.html) · [CSS](server/web/styles.css) · [JavaScript](server/web/app.js) |
+| Android TV player and discovery | [MainActivity.kt](android/app/src/main/java/com/waboocast/tv/MainActivity.kt) · [LanDiscovery.kt](android/app/src/main/java/com/waboocast/tv/LanDiscovery.kt) |
+
+```powershell
+cargo test --locked
+node --check server/web/app.js
+node --check server/tests/watch-party.test.cjs
+node --test server/tests/watch-party.test.cjs
+.\android\gradlew.bat -p android testDebugUnitTest assembleDebug
+```
+
+---
+
 <p align="center">
   <img src="server/web/mascot.png" width="44" alt=""><br>
-  <a href="LICENSE">Licencia MIT</a> · <a href="#inicio">Volver arriba</a>
+  <a href="LICENSE">Licencia MIT / MIT License</a> · <a href="#inicio">Volver arriba / Back to top</a>
 </p>

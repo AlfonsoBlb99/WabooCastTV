@@ -46,6 +46,10 @@ class ServerProtocolTest {
         val burn = "$direct?sub_track=2&burn_in=true&audio_track=1"
         assertEquals("$burn&start_ms=25100", ServerProtocol.segmentUrl(burn, 25100))
         assertEquals(burn, ServerProtocol.segmentUrl(burn, 0))
+        assertEquals(
+            "http://pc/api/subtitles/s1?start_ms=25100#ass",
+            ServerProtocol.segmentUrl("http://pc/api/subtitles/s1#ass", 25100, true),
+        )
         assertEquals(direct, ServerProtocol.segmentUrl(direct, 25100))
     }
 

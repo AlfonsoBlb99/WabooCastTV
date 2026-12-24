@@ -537,6 +537,11 @@
       const resp = await fetch("/health");
       if (!resp.ok) return;
       state.health = await resp.json();
+      if (state.health.hw_encoder === "detecting") {
+        el.pairServerMeta.textContent = "Detectando el codificador de vídeo…";
+        setTimeout(loadHealth, 750);
+        return;
+      }
       if (state.health.hw_encoder) {
         el.pairServerMeta.textContent =
           "Servidor v" + state.health.version + " · Codificador: " + state.health.hw_encoder;
@@ -878,7 +883,7 @@
     if (!id || id !== getCurrentItem()?.id || !language.value) return;
     const track = tracksFor(id).find(s => s.media_id === id && s.language === language.value && !s.sparse);
     if (track && state.subtitleState.source?.id !== track.id)
-      return updateSubtitleSelection({ enabled:true, source:{kind:"external",id:track.id}, burn_in:track.complex_ass });
+      return updateSubtitleSelection({ enabled:true, source:{kind:"external",id:track.id}, auto:true });
   }
   language.addEventListener("change", () => {
     localStorage.setItem("waboo.subLang", language.value);
@@ -1011,7 +1016,7 @@
         updateSubtitleSelection({
           enabled: true,
           source: { kind: "external", id: sub.id },
-          burn_in: Boolean(sub.complex_ass),
+          auto: true,
         });
       });
       actions.appendChild(applyBtn);
@@ -1637,28 +1642,74 @@
         .replace(/\r\n?/g, "\n")
         .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
     }
-    const cues = ["WEBVTT", ""];
+    const cues = [];
+    const styles = new Map();
+    const colours = new Set();
+    let fields = [];
+    let v4Plus = false;
+    const cssColour = (value) => {
+      const abgr = /^&H/i.test(value) ? parseInt(value.slice(2), 16) : Number(value);
+      if (!Number.isInteger(abgr) || abgr < 0) return null;
+      const [r, g, b] = [abgr & 255, (abgr >> 8) & 255, (abgr >> 16) & 255];
+      // Dark text relies on the ASS outline, which cues do not have.
+      if (r * 299 + g * 587 + b * 114 < 64000) return null;
+      const hex = [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("");
+      return hex === "ffffff" ? null : hex;
+    };
     const fmtTs = (t) => {
       const m = t.trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{2})$/);
       if (!m) return null;
       return m[1].padStart(2, "0") + ":" + m[2] + ":" + m[3] + "." + m[4] + "0";
     };
     for (const line of lines) {
+      if (line.startsWith("[")) v4Plus = /^\[v4\+ styles\]/i.test(line);
+      else if (v4Plus && line.startsWith("Format:")) {
+        fields = line.slice(7).split(",").map((f) => f.trim().toLowerCase());
+      } else if (v4Plus && line.startsWith("Style:")) {
+        const values = line.slice(6).split(",").map((v) => v.trim());
+        const style = Object.fromEntries(fields.map((f, i) => [f, values[i]]));
+        styles.set(style.name, style);
+      }
       if (!line.startsWith("Dialogue:")) continue;
       const parts = line.slice(9).split(",");
       if (parts.length < 10) continue;
       const start = fmtTs(parts[1]);
       const end = fmtTs(parts[2]);
-      const txt = parts.slice(9).join(",")
-        .replace(/\{[^}]*\}/g, "")
-        .replace(/\\N/g, "\n")
-        .replace(/\\n/g, "\n")
-        .trim();
+      const style = styles.get(parts[3].trim()) || {};
+      const isOn = (value) => value === "1" || value === "-1";
+      const on = { i: isOn(style.italic), b: isOn(style.bold), u: isOn(style.underline) };
+      let alignment = Number(style.alignment) || 2;
+      let txt = "";
+      // Odd pieces are the contents of the {override} blocks.
+      parts.slice(9).join(",").split(/\{([^}]*)\}/).forEach((piece, index) => {
+        if (index % 2) {
+          for (const [, tag, value] of piece.matchAll(/\\([ibu])([01])(?=\\|\s*$)/g)) on[tag] = value === "1";
+          alignment = Number(piece.match(/\\an([1-9])/)?.[1]) || alignment;
+          return;
+        }
+        const text = piece
+          .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/(?:\\[Nn])+/g, "\n")
+          .replace(/\\h/g, "\u00a0");
+        if (!text) return;
+        const tags = Object.keys(on).filter((tag) => on[tag]);
+        txt += tags.map((tag) => "<" + tag + ">").join("") + text +
+          tags.reverse().map((tag) => "</" + tag + ">").join("");
+      });
+      txt = txt.trim();
       if (start && end && txt) {
-        cues.push(start + " --> " + end, txt, "");
+        const colour = cssColour(style.primarycolour);
+        if (colour) {
+          colours.add(colour);
+          txt = "<c.c" + colour + ">" + txt + "</c>";
+        }
+        const settings = (alignment > 6 ? " line:0" : alignment > 3 ? " line:50%" : "") +
+          [" align:left", "", " align:right"][(alignment - 1) % 3];
+        cues.push(start + " --> " + end + settings, txt, "");
       }
     }
-    return cues.join("\n");
+    const rules = [...colours].map((c) => "::cue(.c" + c + ") { color: #" + c + "; }");
+    return ["WEBVTT", "", ...(rules.length ? ["STYLE", ...rules, ""] : []), ...cues].join("\n");
   }
 
   async function wpLoadSidecarSubtitles() {
@@ -2095,7 +2146,7 @@
       await updateSubtitleSelection({
         enabled: true,
         source: { kind: "external", id: lastUploaded.id },
-        burn_in: autoBurn,
+        auto: true,
       });
       showToast(
         autoBurn
@@ -2138,7 +2189,7 @@
           await updateSubtitleSelection({
             enabled: true,
             source: { kind: "external", id: first.id },
-            burn_in: Boolean(first.complex_ass),
+            auto: true,
           });
         }
         showToast(

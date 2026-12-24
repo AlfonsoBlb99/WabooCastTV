@@ -91,6 +91,7 @@ class WabooClient {
             .addInterceptor { chain ->
                 val authed = chain.request().newBuilder()
                     .header("Authorization", "Bearer $token")
+                    .apply { VideoCapabilities.declared?.let { header(VideoCapabilities.HEADER, it) } }
                     .build()
                 chain.proceed(authed)
             }

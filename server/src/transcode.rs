@@ -2,17 +2,44 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use futures_core::Stream;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::process::{ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::media::{is_compatible_video_profile, MediaInfo};
 use crate::subtitles::{escape_ffmpeg_filter_path, SubtitleFormat, TempSubtitleGuard};
+
+mod pipeline;
+mod qsv_cache;
+
+use pipeline::{apply_hdr_tonemap, cap_hdr_strategy, qsv_args_with_decoder, tune_fragments};
+#[cfg(test)]
+use pipeline::HDR_TONEMAP_FILTER;
+
+const DEFAULT_MAX_TRANSCODES: usize = 2;
+const MAX_TRANSCODES_LIMIT: usize = 16;
+const TRANSCODE_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn parse_max_transcodes(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=MAX_TRANSCODES_LIMIT).contains(&n))
+        .unwrap_or(DEFAULT_MAX_TRANSCODES)
+}
+
+fn transcode_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let limit = parse_max_transcodes(std::env::var("WABOOCAST_MAX_TRANSCODES").ok().as_deref());
+        Arc::new(Semaphore::new(limit))
+    })
+}
 
 const PIPE_CHUNK_BYTES: usize = 128 * 1024;
 const MIN_HEIGHT: u32 = 144;
@@ -391,6 +418,11 @@ pub fn build_ffmpeg_args(
                 }
             }
             let mut filters: Vec<String> = Vec::new();
+            // Render text at the delivery resolution. Both ass and subtitles
+            // use libass, which maps script coordinates to the filtered frame.
+            if let Some(h) = max_height {
+                filters.push(format!("scale=-2:{h}"));
+            }
             if let Some(sub) = burn_in {
                 // Input seeking resets timestamps. Render cues on the original timeline,
                 // then return video to the same segment-relative clock as audio.
@@ -419,9 +451,6 @@ pub fn build_ffmpeg_args(
                     filters.push(format!("setpts=PTS-{ms}/1000/TB"));
                 }
             }
-            if let Some(h) = max_height {
-                filters.push(format!("scale=-2:{h}"));
-            }
             if !filters.is_empty() {
                 args.push("-vf".into());
                 args.push(filters.join(",").into());
@@ -434,6 +463,13 @@ pub fn build_ffmpeg_args(
         }
     }
 
+    // Bound the wait independently of the source GOP. The 1.5 s cap
+    // reduces fragment count for the measured QSV + external ASS path.
+    let fragment_us = match (encoder, burn_in) {
+        (HwEncoder::Qsv, Some(BurnInSubtitle::External { format: SubtitleFormat::Ass, .. })) => "1500000",
+        _ => "1000000",
+    };
+    args.extend(["-frag_duration", fragment_us].map(OsString::from));
     args.extend(
         [
             "-f",
@@ -452,7 +488,9 @@ struct PipeStream {
     exit: Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send>>,
     // Dropped after child so the temporary external subtitle file is removed once ffmpeg stops.
     _temp_sub: Option<TempSubtitleGuard>,
-    stdout: ChildStdout,
+    // Released once the HTTP stream ends or disconnects, freeing the transcode slot.
+    _permit: Option<OwnedSemaphorePermit>,
+    stdout: tokio::io::Chain<std::io::Cursor<Vec<u8>>, ChildStdout>,
     buf: Option<Vec<u8>>,
 }
 
@@ -497,16 +535,153 @@ impl Stream for PipeStream {
     }
 }
 
-pub fn stream_ffmpeg_pipe(
+#[cfg(test)]
+fn qsv_args(args: &[OsString], info: &MediaInfo, strategy: StreamStrategy) -> Option<Vec<OsString>> {
+    qsv_args_with_decoder(args, info, strategy).map(|(gpu, _)| gpu)
+}
+
+// Do not commit the HTTP response until the accelerated pipeline emits media.
+// A failed decoder may have emitted an MP4 header before exiting.
+async fn read_prefix(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let size = reader.read_u32().await?;
+        let mut kind = [0; 4];
+        reader.read_exact(&mut kind).await?;
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes.extend_from_slice(&kind);
+        if &kind == b"mdat" && size > 8 {
+            bytes.push(reader.read_u8().await?);
+            return Ok(bytes);
+        }
+        if size < 8 || (size - 8) as usize > (1024 * 1024usize).saturating_sub(bytes.len()) {
+            return Err(std::io::Error::other("unexpected MP4 prefix"));
+        }
+        let offset = bytes.len();
+        bytes.resize(offset + (size - 8) as usize, 0);
+        reader.read_exact(&mut bytes[offset..]).await?;
+    }
+}
+
+const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
+
+struct PipeOpenError {
+    io: std::io::Error,
+    stderr: String,
+    timed_out: bool,
+}
+
+impl std::fmt::Display for PipeOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(first) = self.stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+            write!(f, "{} ({first})", self.io)
+        } else {
+            write!(f, "{}", self.io)
+        }
+    }
+}
+
+async fn collect_and_drain_stderr(mut stderr: tokio::process::ChildStderr) -> String {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 1024];
+    while let Ok(n) = stderr.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if captured.len() < MAX_CAPTURED_STDERR_BYTES {
+            let take = (MAX_CAPTURED_STDERR_BYTES - captured.len()).min(n);
+            captured.extend_from_slice(&buf[..take]);
+        }
+    }
+    String::from_utf8_lossy(&captured).into_owned()
+}
+
+async fn open_pipe(args: &[OsString], validate: bool)
+    -> Result<(tokio::process::Child, ChildStdout, Vec<u8>), PipeOpenError>
+{
+    let mut child = Command::new("ffmpeg")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if validate { Stdio::piped() } else { Stdio::null() })
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|io| PipeOpenError {
+            io,
+            stderr: String::new(),
+            timed_out: false,
+        })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| PipeOpenError {
+        io: std::io::Error::other("missing stdout"),
+        stderr: String::new(),
+        timed_out: false,
+    })?;
+    if !validate {
+        return Ok((child, stdout, Vec::new()));
+    }
+
+    // Drain stderr concurrently so a long-running ffmpeg never blocks on a full pipe buffer.
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(collect_and_drain_stderr(stderr)));
+
+    match tokio::time::timeout(std::time::Duration::from_secs(12), read_prefix(&mut stdout)).await {
+        Ok(Ok(prefix)) => Ok((child, stdout, prefix)),
+        Ok(Err(io)) => {
+            if tokio::time::timeout(std::time::Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            let stderr = match stderr_task {
+                Some(task) => tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            Err(PipeOpenError {
+                io,
+                stderr,
+                timed_out: false,
+            })
+        }
+        Err(elapsed) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr = match stderr_task {
+                Some(task) => tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            Err(PipeOpenError {
+                io: std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed),
+                stderr,
+                timed_out: true,
+            })
+        }
+    }
+}
+
+pub async fn stream_ffmpeg_pipe(
     path: &Path,
     method: &Method,
     strategy: StreamStrategy,
-    encoder: HwEncoder,
+    mut encoder: HwEncoder,
+    info: Option<&MediaInfo>,
     start_ms: Option<u64>,
     burn_in: Option<&BurnInSubtitle>,
     temp_sub: Option<TempSubtitleGuard>,
     audio_track: Option<usize>,
 ) -> Result<Response, StatusCode> {
+    let strategy = cap_hdr_strategy(strategy, info);
     let mode_label = match strategy {
         StreamStrategy::Remux { .. } => "remux",
         StreamStrategy::Transcode { .. } => "transcode",
@@ -528,32 +703,112 @@ pub fn stream_ffmpeg_pipe(
         return Ok(resp);
     }
 
-    let args = build_ffmpeg_args(path, strategy, encoder, start_ms, burn_in, audio_track);
-    let mut child = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let permit = if matches!(strategy, StreamStrategy::Transcode { .. }) {
+        let sem = Arc::clone(transcode_semaphore());
+        Some(
+            tokio::time::timeout(TRANSCODE_PERMIT_WAIT, sem.acquire_owned())
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        )
+    } else {
+        None
+    };
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-
+    let fragment_ms = std::env::var("WABOOCAST_FRAGMENT_MS").unwrap_or_default();
+    let make_args = |codec| {
+        let mut args = build_ffmpeg_args(path, strategy, codec, start_ms, burn_in, audio_track);
+        apply_hdr_tonemap(&mut args, strategy, info);
+        tune_fragments(&mut args, strategy, &fragment_ms);
+        args
+    };
+    let mut args = make_args(encoder);
+    let mut pipe = None;
+    let mut full_qsv = false;
+    if matches!(strategy, StreamStrategy::Transcode { .. }) && encoder != HwEncoder::Libx264 {
+        let mut pending_qsv_failure: Option<(qsv_cache::QsvDecodeKey, String)> = None;
+        if encoder == HwEncoder::Qsv && burn_in.is_none() {
+            if let Some((gpu, decoder)) =
+                info.and_then(|m| qsv_args_with_decoder(&args, m, strategy))
+            {
+                let cache_key = info.and_then(qsv_cache::QsvDecodeKey::from_media_info);
+                if let Some((key, reason)) = cache_key.as_ref().and_then(|key| {
+                    qsv_cache::global()
+                        .cached_failure_reason(key)
+                        .map(|reason| (key, reason))
+                }) {
+                    eprintln!(
+                        "Skipping QSV decode for {} ({}-bit) due to cached failure: {reason}",
+                        key.codec, key.bit_depth
+                    );
+                } else {
+                    match open_pipe(&gpu, true).await {
+                        Ok(opened) => {
+                            if let Some(key) = &cache_key {
+                                qsv_cache::global().record_success(key);
+                            }
+                            pipe = Some(opened);
+                            full_qsv = true;
+                        }
+                        Err(err) => {
+                            if !err.timed_out {
+                                if let (Some(key), Some(reason)) = (
+                                    cache_key,
+                                    qsv_cache::classify_qsv_decode_failure(&err.stderr, decoder),
+                                ) {
+                                    pending_qsv_failure = Some((key, reason));
+                                }
+                            }
+                            eprintln!(
+                                "QSV pipeline unavailable, retrying with software filters: {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if pipe.is_none() {
+            pipe = open_pipe(&args, true).await.inspect_err(|err| {
+                eprintln!("{} unavailable, retrying with libx264: {err}", encoder.as_str());
+            }).ok();
+            // Only cache the QSV decode failure once CPU decode succeeds on the same input,
+            // preventing corrupt/missing files or system-wide failures from poisoning the cache.
+            if pipe.is_some() {
+                if let Some((key, reason)) = pending_qsv_failure {
+                    let ttl = qsv_cache::global().record_failure(key.clone(), reason.clone());
+                    eprintln!(
+                        "Cached QSV decode failure for {} ({}-bit) for {}s: {reason}",
+                        key.codec,
+                        key.bit_depth,
+                        ttl.as_secs()
+                    );
+                }
+            }
+        }
+        if pipe.is_none() {
+            encoder = HwEncoder::Libx264;
+            args = make_args(encoder);
+        }
+    }
+    let (mut child, stdout, prefix) = match pipe {
+        Some(pipe) => pipe,
+        None => open_pipe(&args, false).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    };
     let stream = PipeStream {
         exit: Box::pin(async move {
             tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
                 .await.map_err(std::io::Error::other)?
         }),
         _temp_sub: temp_sub,
-        stdout,
+        _permit: permit,
+        stdout: std::io::Cursor::new(prefix).chain(stdout),
         buf: None,
     };
 
     let mut resp = Response::new(Body::from_stream(stream));
+    if full_qsv {
+        resp.headers_mut().insert("x-waboocast-pipeline", HeaderValue::from_static("qsv"));
+    }
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -587,6 +842,7 @@ mod tests {
             video_codec: video_codec.map(str::to_string),
             video_profile: video_profile.map(str::to_string),
             video_pix_fmt: video_pix_fmt.map(str::to_string),
+            color_transfer: None,
             width: height.map(|h| h * 16 / 9),
             height,
             audio_tracks: audio_codec
@@ -603,6 +859,129 @@ mod tests {
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
             direct_play,
+        }
+    }
+
+    #[test]
+    fn tv_fragment_calibration_is_bounded_and_transcode_only() {
+        let mode = StreamStrategy::Transcode { max_height: None, copy_audio: true };
+        let base = build_ffmpeg_args(Path::new("x.mp4"), mode, HwEncoder::Libx264, None, None, None);
+        for (ms, seconds) in [("500", "0.5"), ("1000", "1"), ("1500", "1.5"), ("2000", "2")] {
+            let mut args = base.clone();
+            tune_fragments(&mut args, mode, ms);
+            assert!(args.windows(2).any(|p| p[0] == "-frag_duration" && p[1] == OsString::from(format!("{ms}000"))));
+            assert!(args.windows(2).any(|p| p[0] == "-force_key_frames" && p[1] == OsString::from(format!("expr:gte(t,n_forced*{seconds})"))));
+        }
+        let mut args = base.clone();
+        tune_fragments(&mut args, mode, "10");
+        tune_fragments(&mut args, StreamStrategy::Remux { copy_audio: true }, "500");
+        assert_eq!(args, base);
+    }
+
+    #[test]
+    fn qsv_downscale_only_for_supported_inputs() {
+        let mut info = sample_media("mp4", Some("h264"), None, Some("yuv420p"), Some(1080), Some("aac"), true);
+        let mode = StreamStrategy::Transcode { max_height: Some(720), copy_audio: true };
+        let args = build_ffmpeg_args(Path::new("x.mp4"), mode, HwEncoder::Qsv, Some(1000), None, None);
+        let gpu = qsv_args(&args, &info, mode).unwrap();
+        assert!(gpu.iter().any(|a| a == "-xerror"));
+        assert!(!args.iter().any(|a| a == "-xerror"));
+        assert!(gpu.windows(2).any(|p| p == ["-frag_duration", "1000000"]));
+        assert!(gpu.windows(2).any(|p| p == ["-vf", "vpp_qsv=w=1280:h=720:format=nv12"]));
+        assert!(gpu.windows(2).any(|p| p == ["-ss", "1.000"]));
+        info.video_pix_fmt = Some("yuv420p10le".into());
+        assert!(qsv_args(&args, &info, mode).is_none());
+    }
+
+    #[test]
+    fn qsv_supports_vp9_av1_and_no_resize_but_skips_hdr() {
+        for (codec, expected_dec) in [("vp9", "vp9_qsv"), ("av1", "av1_qsv")] {
+            let mut info = sample_media("webm", Some(codec), None, Some("yuv420p"), Some(1080), Some("opus"), false);
+            let no_resize = StreamStrategy::Transcode { max_height: None, copy_audio: false };
+            let args = build_ffmpeg_args(Path::new("x.webm"), no_resize, HwEncoder::Qsv, None, None, None);
+            let gpu = qsv_args(&args, &info, no_resize).unwrap();
+            assert!(gpu.windows(2).any(|p| p == ["-c:v", expected_dec]));
+            assert!(!gpu.iter().any(|a| a == "-vf"));
+
+            info.color_transfer = Some("smpte2084".into());
+            assert!(qsv_args(&args, &info, no_resize).is_none());
+        }
+    }
+
+    #[test]
+    fn hdr_tonemap_places_filter_after_scale_and_before_subtitles() {
+        let mut info = sample_media("matroska,webm", Some("hevc"), Some("Main 10"), Some("yuv420p10le"), Some(2160), Some("aac"), false);
+        info.color_transfer = Some("smpte2084".into());
+
+        let scaled = StreamStrategy::Transcode { max_height: Some(1080), copy_audio: true };
+        let burn = BurnInSubtitle::External { path: PathBuf::from("sub.srt"), format: SubtitleFormat::Srt };
+        let mut args = build_ffmpeg_args(Path::new("x.mkv"), scaled, HwEncoder::Qsv, None, Some(&burn), None);
+        apply_hdr_tonemap(&mut args, scaled, Some(&info));
+        let vf = args[args.iter().position(|a| a == "-vf").unwrap() + 1].to_string_lossy();
+        assert!(vf.starts_with(&format!("scale=-2:1080,{HDR_TONEMAP_FILTER},subtitles=")));
+
+        let unscaled = StreamStrategy::Transcode { max_height: None, copy_audio: true };
+        let mut plain = build_ffmpeg_args(Path::new("x.mkv"), unscaled, HwEncoder::Qsv, None, None, None);
+        apply_hdr_tonemap(&mut plain, unscaled, Some(&info));
+        assert!(plain.windows(2).any(|p| p == ["-vf", HDR_TONEMAP_FILTER]));
+    }
+
+    #[test]
+    fn cap_hdr_strategy_limits_unscaled_4k_hdr_to_1080p() {
+        let mut hdr4k = sample_media("matroska,webm", Some("hevc"), Some("Main 10"), Some("yuv420p10le"), Some(2160), Some("aac"), false);
+        hdr4k.color_transfer = Some("smpte2084".into());
+        let unscaled = StreamStrategy::Transcode { max_height: None, copy_audio: true };
+        assert_eq!(
+            cap_hdr_strategy(unscaled, Some(&hdr4k)),
+            StreamStrategy::Transcode { max_height: Some(1080), copy_audio: true }
+        );
+        let explicit = StreamStrategy::Transcode { max_height: Some(720), copy_audio: true };
+        assert_eq!(cap_hdr_strategy(explicit, Some(&hdr4k)), explicit);
+
+        hdr4k.color_transfer = None;
+        assert_eq!(cap_hdr_strategy(unscaled, Some(&hdr4k)), unscaled);
+    }
+
+    #[test]
+    fn parse_max_transcodes_bounds_env_values() {
+        assert_eq!(parse_max_transcodes(None), DEFAULT_MAX_TRANSCODES);
+        assert_eq!(parse_max_transcodes(Some("0")), DEFAULT_MAX_TRANSCODES);
+        assert_eq!(parse_max_transcodes(Some("99")), DEFAULT_MAX_TRANSCODES);
+        assert_eq!(parse_max_transcodes(Some("4")), 4);
+    }
+
+    #[tokio::test]
+    async fn mp4_prefix_rejects_empty_or_truncated_media_and_replays_every_byte() {
+        let data = b"\0\0\0\x0cftypabcd\0\0\0\x0bmdatxyz";
+        let mut reader = &data[..];
+        let mut prefix = read_prefix(&mut reader).await.unwrap();
+        prefix.extend_from_slice(reader);
+        assert_eq!(prefix, data);
+        assert!(read_prefix(&mut &data[..20]).await.is_err());
+        assert!(read_prefix(&mut &b"\x7f\0\0\0moov"[..]).await.is_err());
+    }
+
+    #[test]
+    fn external_ass_is_rendered_at_output_size_on_the_original_timeline() {
+        let sub = BurnInSubtitle::External {
+            path: PathBuf::from("captions.ass"),
+            format: SubtitleFormat::Ass,
+        };
+        for encoder in [HwEncoder::Libx264, HwEncoder::Qsv] {
+            let args = build_ffmpeg_args(
+                Path::new("source.mp4"),
+                StreamStrategy::Transcode { max_height: Some(1080), copy_audio: true },
+                encoder,
+                Some(2500),
+                Some(&sub),
+                None,
+            );
+            assert!(args.windows(2).any(|p| p == [
+                "-vf",
+                "scale=-2:1080,setpts=PTS+2500/1000/TB,ass='captions.ass',setpts=PTS-2500/1000/TB",
+            ]));
+            let duration = if encoder == HwEncoder::Qsv { "1500000" } else { "1000000" };
+            assert!(args.windows(2).any(|p| p == ["-frag_duration", duration]));
         }
     }
 
@@ -853,7 +1232,7 @@ mod tests {
         assert!(burn_args.windows(2).any(|w| {
             w == [
                 "-vf",
-                r"subtitles='D\:/Movies/Test \[1\]/movie.mkv':si=2,scale=-2:720",
+                r"scale=-2:720,subtitles='D\:/Movies/Test \[1\]/movie.mkv':si=2",
             ]
         }));
     }

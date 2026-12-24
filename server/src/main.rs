@@ -1,4 +1,5 @@
 mod auth;
+mod capabilities;
 mod mdns;
 mod media;
 mod playback;
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::auth::AuthState;
+use crate::capabilities::VideoCaps;
 use crate::playback::{
     PlaybackCommand, PlaybackState, PlaybackStateStore,
     MAX_PLAYBACK_BODY_BYTES,
@@ -42,7 +44,7 @@ pub const MAX_QUEUE_BODY_BYTES: usize = 64 * 1024;
 const WEB_INDEX_HTML: &str = include_str!("../web/index.html");
 const WEB_STYLES_CSS: &str = include_str!("../web/styles.css");
 const WEB_APP_JS: &str = include_str!("../web/app.js");
-const WEB_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; style-src 'self'; script-src 'self'";
+const WEB_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; media-src 'self' blob:; style-src 'self'; script-src 'self'";
 
 #[derive(Parser, Debug, PartialEq, Eq)]
 #[command(name = "waboocast", version, about = "WabooCast LAN media server")]
@@ -75,7 +77,7 @@ struct AppState {
     series_prefs: series::SeriesPrefsStore,
     thumbnails: ThumbnailCache,
     auth: AuthState,
-    hw_encoder: HwEncoder,
+    hw_encoder: tokio::sync::watch::Receiver<Option<HwEncoder>>,
     http_port: u16,
 }
 
@@ -284,7 +286,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         files_loaded: state.queue.len(),
-        hw_encoder: state.hw_encoder.as_str(),
+        hw_encoder: state.hw_encoder.borrow().map(HwEncoder::as_str).unwrap_or("detecting"),
     })
 }
 
@@ -411,7 +413,8 @@ fn record_audio_preference(state: &AppState, track_index: usize) {
         .record_audio(&series_key, track_index, track.as_ref());
 }
 
-fn record_subtitle_preference(state: &AppState, selection: &SubtitleSelection) {
+fn record_subtitle_preference(state: &AppState, selection: &SubtitleSelection, auto: bool) {
+    let burn_in = (!auto).then_some(selection.burn_in);
     let Some(current_id) = state.queue.current_id() else {
         return;
     };
@@ -428,7 +431,7 @@ fn record_subtitle_preference(state: &AppState, selection: &SubtitleSelection) {
                 title: None,
                 format: None,
                 track_order: None,
-                burn_in: false,
+                burn_in: None,
             },
         );
         return;
@@ -455,7 +458,7 @@ fn record_subtitle_preference(state: &AppState, selection: &SubtitleSelection) {
                 title: track.and_then(|t| t.title.clone()),
                 format: fmt,
                 track_order: pos,
-                burn_in: selection.burn_in,
+                burn_in,
             }
         }
         Some(SubtitleSource::External { id }) => {
@@ -471,7 +474,7 @@ fn record_subtitle_preference(state: &AppState, selection: &SubtitleSelection) {
                 title: ext.as_ref().map(|s| s.label.clone()),
                 format: fmt,
                 track_order: None,
-                burn_in: selection.burn_in,
+                burn_in,
             }
         }
         None => return,
@@ -841,7 +844,7 @@ async fn serve_media(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let query = match transcode::parse_stream_query(uri.query()) {
+    let mut query = match transcode::parse_stream_query(uri.query()) {
         Ok(q) => q,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
@@ -849,6 +852,13 @@ async fn serve_media(
     let Some((path, media_info)) = state.queue.resolve_item(&id) else {
         return error_response(StatusCode::NOT_FOUND, "media not found");
     };
+
+    // A range continues a direct stream that the player already decodes.
+    if !headers.contains_key(header::RANGE) {
+        if let Some(caps) = VideoCaps::from_headers(&headers) {
+            query = caps.negotiate(media_info.as_deref(), query);
+        }
+    }
 
     let mut temp_sub: Option<TempSubtitleGuard> = None;
     let burn_in = if query.wants_burn_in() {
@@ -898,7 +908,14 @@ async fn serve_media(
         None
     };
 
-    let strategy = transcode::decide_strategy(media_info.as_deref(), &query);
+    let mut strategy = transcode::decide_strategy(media_info.as_deref(), &query);
+    if uri.query().is_some_and(|q| q.split('&').any(|pair| pair == "audio_codec=aac")) {
+        if let StreamStrategy::Remux { copy_audio } | StreamStrategy::Transcode { copy_audio, .. } =
+            &mut strategy
+        {
+            *copy_audio = false;
+        }
+    }
     match strategy {
         StreamStrategy::Direct => match media::serve_file_range(&path, &method, &headers).await {
             Ok(mut resp) => {
@@ -912,16 +929,25 @@ async fn serve_media(
             Err(status) => error_response(status, "failed to stream media"),
         },
         StreamStrategy::Remux { .. } | StreamStrategy::Transcode { .. } => {
+            // Direct play and remux never depend on the video encoder.
+            let encoder = if matches!(strategy, StreamStrategy::Transcode { .. }) {
+                let mut rx = state.hw_encoder.clone();
+                let ready = rx.wait_for(Option::is_some).await;
+                ready.ok().and_then(|v| *v).unwrap_or(HwEncoder::Libx264)
+            } else {
+                HwEncoder::Libx264
+            };
             match transcode::stream_ffmpeg_pipe(
                 &path,
                 &method,
                 strategy,
-                state.hw_encoder,
+                encoder,
+                media_info.as_deref(),
                 query.start_ms,
                 burn_in.as_ref(),
                 temp_sub,
                 query.audio_track,
-            ) {
+            ).await {
                 Ok(resp) => resp,
                 Err(status) => error_response(status, "failed to transcode media"),
             }
@@ -994,14 +1020,18 @@ async fn adjust_srt(State(state): State<AppState>, Path(id): Path<String>, Json(
     }
 }
 
-async fn get_subtitle(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn get_subtitle(State(state): State<AppState>, Path(id): Path<String>, uri: Uri) -> Response {
+    let start_ms = match transcode::parse_stream_query(uri.query()) {
+        Ok(query) => query.start_ms.unwrap_or(0),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
     let Some(sub) = state.subtitles.get_external(&id) else {
         return error_response(StatusCode::NOT_FOUND, "subtitle not found");
     };
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, sub.format.content_type())],
-        sub.timed_content(),
+        subtitles::segment_content(sub.format, &sub.timed_content(), start_ms),
     )
         .into_response()
 }
@@ -1051,17 +1081,31 @@ async fn set_subtitle_state(
             }
         }
     }
-    selection.auto = false;
+    let auto = std::mem::take(&mut selection.auto);
     let updated = state.subtitles.set_selection(selection);
-    record_subtitle_preference(&state, &updated);
+    record_subtitle_preference(&state, &updated, auto);
     (StatusCode::OK, Json(updated)).into_response()
 }
 
 async fn extract_media_subtitle(
     State(state): State<AppState>,
     Path((id, track_index)): Path<(String, usize)>,
+    uri: Uri,
 ) -> Response {
+    let start_ms = match transcode::parse_stream_query(uri.query()) {
+        Ok(query) => query.start_ms.unwrap_or(0),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
     match embedded_bytes(&state, &id, track_index).await {
+        Ok((bytes, mime)) if start_ms > 0 => {
+            let format = if mime == subtitles::SubtitleFormat::Ass.content_type() {
+                subtitles::SubtitleFormat::Ass
+            } else {
+                subtitles::SubtitleFormat::Srt
+            };
+            let content = subtitles::segment_content(format, &String::from_utf8_lossy(&bytes), start_ms);
+            ([(header::CONTENT_TYPE, mime)], content).into_response()
+        }
         Ok((bytes, mime)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
         Err((status, msg)) => error_response(status, msg),
     }
@@ -1113,6 +1157,13 @@ async fn shutdown_signal() {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    let (encoder_tx, hw_encoder) = tokio::sync::watch::channel(None);
+    tokio::spawn(async move {
+        let detected = transcode::detect_hw_encoder().await;
+        println!("Hardware encoder: {}", detected.as_str());
+        encoder_tx.send_replace(Some(detected));
+    });
+
     let queue = match QueueState::from_paths(&cli.files).await {
         Ok(queue) => queue,
         Err(err) => {
@@ -1132,8 +1183,6 @@ async fn main() -> ExitCode {
         },
     };
 
-    let hw_encoder = transcode::detect_hw_encoder().await;
-
     let addr = SocketAddr::new(cli.bind, cli.port);
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -1150,7 +1199,6 @@ async fn main() -> ExitCode {
     if let Some(ts_ip) = mdns::detect_tailscale_ipv4() {
         println!("Tailscale: http://{ts_ip}:{}", local_addr.port());
     }
-    println!("Hardware encoder: {}", hw_encoder.as_str());
     println!("pairing PIN: {}", auth.pin());
 
     let discovery_addr = SocketAddr::new(cli.bind, DISCOVERY_UDP_PORT);

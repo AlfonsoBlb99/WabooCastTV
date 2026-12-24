@@ -224,6 +224,7 @@ object ServerProtocol {
         id: String,
         subtitle: SubtitleSelection? = null,
         audioTrack: Int = 0,
+        recoveryQuery: String? = null,
     ): String {
         val base = "${httpBaseUrl.trimEnd('/')}/api/media/$id"
         val params = mutableListOf<String>()
@@ -247,6 +248,7 @@ object ServerProtocol {
         if (audioTrack > 0) {
             params.add("audio_track=$audioTrack")
         }
+        recoveryQuery?.let(params::add)
         return if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
     }
 
@@ -337,6 +339,10 @@ object ServerProtocol {
     fun burnInStream(url: String): Boolean =
         url.substringAfter('?', "").split('&').contains("burn_in=true")
 
+    /** True when the URL itself forces an FFmpeg stream, which seeks through start_ms. */
+    fun convertedStream(url: String): Boolean =
+        burnInStream(url) || url.contains("mode=remux") || url.contains("mode=transcode")
+
     fun remuxUrl(url: String): String {
         if (url.contains("mode=remux")) return url
         val sep = if ('?' in url) '&' else '?'
@@ -345,8 +351,9 @@ object ServerProtocol {
 
     fun segmentUrl(url: String, positionMs: Long, serverSeek: Boolean = burnInStream(url)): String {
         if (positionMs <= 0L || !serverSeek) return url
-        val sep = if ('?' in url) '&' else '?'
-        return "$url${sep}start_ms=$positionMs"
+        val base = url.substringBefore('#')
+        val sep = if ('?' in base) '&' else '?'
+        return "$base${sep}start_ms=$positionMs${url.substring(base.length)}"
     }
 
     fun clampSeekPosition(currentMs: Long, deltaMs: Long, durationMs: Long): Long {

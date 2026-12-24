@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -34,7 +35,9 @@ import androidx.media3.common.Tracks
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
@@ -112,6 +115,7 @@ class MainActivity : Activity() {
     private var reconnectAttempt: Int = 0
     private var streamRetryAttempt: Int = 0
     private var retryAnchorMs = 0L
+    private val decodeRecovery = DecodeRecovery()
     private var pendingResumePositionMs: Long = C.TIME_UNSET
     private var pendingResumePlayWhenReady: Boolean = true
     private var lastReportedSignature: String? = null
@@ -152,18 +156,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private var frameStartMs = 0L
-    private val playerListener = object : Player.Listener {
-        override fun onRenderedFirstFrame() {
-            if (frameStartMs > 0L && android.util.Log.isLoggable("WabooTiming", android.util.Log.DEBUG)) {
-                val elapsed = android.os.SystemClock.elapsedRealtime() - frameStartMs
-                android.util.Log.d("WabooTiming", "First frame in $elapsed ms, burnIn=" + currentSubtitleSelection.burnIn)
+    private val timingTracker = PlaybackTimingTracker()
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onRenderedFirstFrame(
+            eventTime: AnalyticsListener.EventTime,
+            output: Any,
+            renderTimeMs: Long,
+        ) {
+            val line = timingTracker.completeFirstFrame(renderTimeMs)
+            if (line != null && android.util.Log.isLoggable(PlaybackTimingTracker.TAG, android.util.Log.DEBUG)) {
+                android.util.Log.d(PlaybackTimingTracker.TAG, line)
             }
-            frameStartMs = 0L
         }
-
+    }
+    private val playerListener = object : Player.Listener {
         override fun onTracksChanged(tracks: Tracks) {
             val p = player ?: return
+            // ExoPlayer skips a video track without a decoder and reports no error.
+            if (tracks.containsType(C.TRACK_TYPE_VIDEO) &&
+                !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, true) &&
+                recoverWithTranscode(PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED, audioFailed = false)
+            ) return
             applyDirectAudioTrack(p, tracks)
             if (activeSidecarSubUrl == null || !currentSubtitleSelection.enabled || currentSubtitleSelection.burnIn) return
             // A container's default text track must not take precedence over the chosen sidecar.
@@ -187,12 +200,16 @@ class MainActivity : Activity() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
+                Player.STATE_IDLE -> {
+                    timingTracker.cancel()
+                }
                 Player.STATE_READY -> {
                     pendingResumePositionMs = C.TIME_UNSET
                     progressHandler.removeCallbacks(streamRetryRunnable)
                     hidePlayerBanner()
                 }
                 Player.STATE_ENDED -> {
+                    timingTracker.cancel()
                     val finishedId = activeMediaId
                     val p = player
                     if (finishedId != null) {
@@ -245,6 +262,9 @@ class MainActivity : Activity() {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            timingTracker.cancel()
+            val failedMime = (error as? ExoPlaybackException)?.rendererFormat?.sampleMimeType
+            if (recoverWithTranscode(error.errorCode, MimeTypes.isAudio(failedMime))) return
             val isNetworkError = error.errorCode in
                 PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
             if (inPlayerMode && activeStreamUrl != null && isNetworkError && streamRetryAttempt < MAX_STREAM_RETRIES) {
@@ -578,6 +598,7 @@ class MainActivity : Activity() {
             .setLoadControl(loadControl)
             .build()
         exoPlayer.addListener(playerListener)
+        exoPlayer.addAnalyticsListener(analyticsListener)
         player = exoPlayer
         playerView.player = exoPlayer
 
@@ -698,7 +719,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun recoverStreamAfterNetworkError() {
+    private fun recoverStreamAfterNetworkError(timingKind: TimingKind? = null) {
         val exoPlayer = player ?: return
         val url = activeStreamUrl ?: return
         val resumePos = pendingResumePositionMs
@@ -706,10 +727,31 @@ class MainActivity : Activity() {
         progressHandler.removeCallbacks(streamRetryRunnable)
         retryAnchorMs = resumePos
         val playWhenReady = pendingResumePlayWhenReady
-        loadAt(exoPlayer, url, activeSidecarSubUrl, resumePos)
+        loadAt(exoPlayer, url, activeSidecarSubUrl, resumePos, timingKind)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = playWhenReady
     }
+
+    private fun recoverWithTranscode(errorCode: Int, audioFailed: Boolean): Boolean {
+        val p = player ?: return false
+        val mediaId = activeMediaId ?: return false
+        val baseUrl = activeBaseUrl ?: return false
+        if (!inPlayerMode || !decodeRecovery.request(errorCode, audioFailed)) return false
+        val pending = pendingResumePositionMs != C.TIME_UNSET
+        playStream(
+            url = streamUrl(baseUrl, mediaId, currentSubtitleSelection),
+            bannerText = "Formato no compatible. Convirtiendo en el servidor…",
+            sidecarSubUrl = activeSidecarSubUrl,
+            startPositionMs = if (pending) pendingResumePositionMs else absolutePosition(p),
+            playWhenReady = if (pending) pendingResumePlayWhenReady else p.playWhenReady,
+        )
+        syncProgressTicker()
+        reportPlaybackState(force = true)
+        return true
+    }
+
+    private fun streamUrl(baseUrl: String, mediaId: String, selection: SubtitleSelection): String =
+        ServerProtocol.mediaUrl(baseUrl, mediaId, selection, activeAudioTrackIndex, decodeRecovery.streamQuery)
 
     private fun handleServerEvent(event: ServerEvent) {
         when (event) {
@@ -747,6 +789,7 @@ class MainActivity : Activity() {
                     activeStreamUrl = null
                     activeSidecarSubUrl = null
                     pendingResumePositionMs = C.TIME_UNSET
+                    timingTracker.cancel()
                     clearPlaybackCheckpoint()
                     player?.stop()
                     player?.clearMediaItems()
@@ -760,10 +803,11 @@ class MainActivity : Activity() {
                     activeMediaId = nextId
                     activeMediaName = event.currentName ?: nextId
                     manualAudioSelection = false
+                    decodeRecovery.reset()
                     activeAudioTrackIndex = event.audioTrack
                     val baseUrl = activeBaseUrl
                     val resolvedUrl = if (baseUrl != null) {
-                        ServerProtocol.mediaUrl(baseUrl, nextId, currentSubtitleSelection, activeAudioTrackIndex)
+                        streamUrl(baseUrl, nextId, currentSubtitleSelection)
                     } else {
                         nextUrl
                     }
@@ -1222,8 +1266,7 @@ class MainActivity : Activity() {
 
     private fun isServerSeekStream(url: String?): Boolean {
         if (url == null) return false
-        return ServerProtocol.burnInStream(url) || activeStreamMode != "direct" ||
-            url.contains("mode=remux")
+        return ServerProtocol.convertedStream(url) || activeStreamMode != "direct"
     }
 
     private fun absolutePosition(p: ExoPlayer) =
@@ -1235,12 +1278,30 @@ class MainActivity : Activity() {
         return p.duration.takeIf { it > 0 }?.plus(segmentStartMs) ?: 0L
     }
 
-    private fun loadAt(p: ExoPlayer, url: String, sidecar: String?, position: Long) {
+    private fun loadAt(
+        p: ExoPlayer,
+        url: String,
+        sidecar: String?,
+        position: Long,
+        timingKind: TimingKind? = null,
+    ) {
         val target = position.coerceAtLeast(0L)
         val serverSeek = isServerSeekStream(url)
         segmentStartMs = if (serverSeek) target else 0L
-        val item = buildMediaItem(ServerProtocol.segmentUrl(url, target, serverSeek), sidecar)
-        frameStartMs = android.os.SystemClock.elapsedRealtime()
+        val item = buildMediaItem(
+            ServerProtocol.segmentUrl(url, target, serverSeek),
+            sidecar?.let { ServerProtocol.segmentUrl(it, target, serverSeek) },
+        )
+        if (timingKind != null) {
+            timingTracker.start(
+                kind = timingKind,
+                mode = if (serverSeek) TimingMode.FFMPEG else TimingMode.DIRECT,
+                burnIn = ServerProtocol.burnInStream(url),
+                nowMs = SystemClock.elapsedRealtime(),
+            )
+        } else {
+            timingTracker.cancel()
+        }
         p.setMediaItem(item, target - segmentStartMs)
     }
 
@@ -1249,7 +1310,7 @@ class MainActivity : Activity() {
         val target = ServerProtocol.clampSeekPosition(base, delta, duration)
         if (pendingResumePositionMs != C.TIME_UNSET) {
             pendingResumePositionMs = target
-            recoverStreamAfterNetworkError()
+            recoverStreamAfterNetworkError(TimingKind.SEEK)
             return
         }
         val url = activeStreamUrl
@@ -1260,9 +1321,19 @@ class MainActivity : Activity() {
                 ServerProtocol.remuxUrl(url)
             } else url
             activeStreamUrl = seekUrl
-            loadAt(p, seekUrl, activeSidecarSubUrl, start)
+            loadAt(p, seekUrl, activeSidecarSubUrl, start, TimingKind.SEEK)
             p.prepare()
         } else {
+            if (p.playbackState != Player.STATE_IDLE && p.currentMediaItem != null) {
+                timingTracker.start(
+                    kind = TimingKind.SEEK,
+                    mode = TimingMode.DIRECT,
+                    burnIn = url?.let(ServerProtocol::burnInStream) == true,
+                    nowMs = SystemClock.elapsedRealtime(),
+                )
+            } else {
+                timingTracker.cancel()
+            }
             p.seekTo(target)
         }
     }
@@ -1297,12 +1368,7 @@ class MainActivity : Activity() {
         // Remux/transcode stream only pipes one audio track: reload stream with ?audio_track=N.
         val mediaId = activeMediaId ?: return
         val baseUrl = activeBaseUrl ?: return
-        val desiredStreamUrl = ServerProtocol.mediaUrl(
-            baseUrl,
-            mediaId,
-            currentSubtitleSelection,
-            activeAudioTrackIndex,
-        )
+        val desiredStreamUrl = streamUrl(baseUrl, mediaId, currentSubtitleSelection)
         if (desiredStreamUrl != activeStreamUrl) {
             val pos = absolutePosition(p)
             val wasPlaying = p.playWhenReady
@@ -1344,7 +1410,7 @@ class MainActivity : Activity() {
         val baseUrl = activeBaseUrl ?: return
         val p = player ?: return
 
-        val desiredStreamUrl = ServerProtocol.mediaUrl(baseUrl, mediaId, selection, activeAudioTrackIndex)
+        val desiredStreamUrl = streamUrl(baseUrl, mediaId, selection)
         val desiredSidecarUrl = resolveSidecarSubtitleUrl(baseUrl, mediaId, selection)
 
         if (desiredStreamUrl != activeStreamUrl || desiredSidecarUrl != activeSidecarSubUrl) {
@@ -1404,7 +1470,7 @@ class MainActivity : Activity() {
         progressHandler.removeCallbacks(streamRetryRunnable)
         hideWaitingScreen()
         showPlayerBanner(bannerText, transient = transientBanner)
-        loadAt(exoPlayer, url, sidecarSubUrl, startPositionMs)
+        loadAt(exoPlayer, url, sidecarSubUrl, startPositionMs, TimingKind.LOAD)
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
         exoPlayer.prepare()
@@ -1494,9 +1560,11 @@ class MainActivity : Activity() {
         activeSidecarSubUrl = null
         currentSubtitleSelection = SubtitleSelection()
         lastReportedSignature = null
+        timingTracker.cancel()
         hidePlayerControls()
 
         playerView.player = null
+        player?.removeAnalyticsListener(analyticsListener)
         player?.removeListener(playerListener)
         player?.release()
         player = null

@@ -48,7 +48,7 @@ async fn spawn_test_server_with_encoder(
         series_prefs: series::SeriesPrefsStore::in_memory(),
         thumbnails: ThumbnailCache::with_default_budget(),
         auth: AuthState::new(pin.to_string()),
-        hw_encoder,
+        hw_encoder: tokio::sync::watch::channel(Some(hw_encoder)).1,
         http_port: addr.port(),
     };
     let server = tokio::spawn(async move {
@@ -457,9 +457,13 @@ struct WsTestClient {
 
 impl WsTestClient {
     async fn connect(addr: SocketAddr, token: &str) -> Self {
+        Self::connect_with(addr, token, "").await
+    }
+
+    async fn connect_with(addr: SocketAddr, token: &str, extra_headers: &str) -> Self {
         let mut stream = TcpStream::connect(addr).await.expect("connect ws");
         let req = format!(
-            "GET /ws?token={token} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /ws?token={token} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.expect("write ws upgrade");
 
@@ -759,7 +763,7 @@ async fn manual_audio_during_probe_supersedes_the_previous_choice() {
         series_prefs: series::SeriesPrefsStore::in_memory(),
         thumbnails: ThumbnailCache::with_default_budget(),
         auth: AuthState::new("314159".to_string()),
-        hw_encoder: HwEncoder::Libx264,
+        hw_encoder: tokio::sync::watch::channel(Some(HwEncoder::Libx264)).1,
         http_port: 8080,
     };
     let (_, mut pending, _) = state.queue.enqueue_files_fast(&[file]).await.unwrap();
@@ -773,12 +777,58 @@ async fn manual_audio_during_probe_supersedes_the_previous_choice() {
             index, codec: "aac".into(), language: None, title: None, channels: Some(2),
         }).collect(),
         duration_ms: None, format_name: None, video_codec: None, video_profile: None,
-        video_pix_fmt: None, width: None, height: None, subtitle_tracks: vec![],
+        video_pix_fmt: None, color_transfer: None, width: None, height: None, subtitle_tracks: vec![],
         chapters: vec![], direct_play: true,
     };
     assert!(state.queue.update_probed_item(&id, key, Some(info), false));
     apply_series_preferences(&state, &id).await;
     assert_eq!(state.playback.snapshot().audio_track, 0);
+}
+
+#[tokio::test]
+async fn automatic_ass_choice_is_inspected_again_per_episode_and_manual_is_kept() {
+    let dir = TestDir::new("ass_series");
+    let files = ["Dark.S01E01.mp4", "Dark.S01E02.mp4"].map(|name| dir.0.join(name));
+    let scripts = ["Simple", "{\\pos(1,1)}Cartel"].map(|text| {
+        format!("[Script Info]\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{text}\n")
+    });
+    for (file, script) in files.iter().zip(&scripts) {
+        fs::write(file, b"unprobed").unwrap();
+        fs::write(file.with_extension("ass"), script).unwrap();
+    }
+    let state = AppState {
+        queue: QueueState::from_paths(&files).await.unwrap(),
+        playback: PlaybackStateStore::new(),
+        subtitles: SubtitleState::new(),
+        series_prefs: series::SeriesPrefsStore::in_memory(),
+        thumbnails: ThumbnailCache::with_default_budget(),
+        auth: AuthState::new("314159".to_string()),
+        hw_encoder: tokio::sync::watch::channel(Some(HwEncoder::Libx264)).1,
+        http_port: 8080,
+    };
+    auto_scan_subtitles_for_items(&state).await;
+    let first = state.queue.current_id().unwrap();
+    let simple = state.subtitles.list_external(Some(&first))[0].id.clone();
+
+    for (auto, next_burn_in) in [(true, true), (false, false)] {
+        state.queue.select_removing_prev(&first, None).unwrap();
+        let chosen = SubtitleSelection {
+            enabled: true,
+            source: Some(SubtitleSource::External { id: simple.clone() }),
+            auto,
+            ..Default::default()
+        };
+        let response = set_subtitle_state(State(state.clone()), Json(chosen)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!state.subtitles.selection().burn_in);
+
+        let next = state.queue.snapshot().items[1].id.clone();
+        state.queue.select_removing_prev(&next, None).unwrap();
+        apply_series_preferences(&state, &next).await;
+        let selection = state.subtitles.selection();
+        assert_ne!(selection.source, Some(SubtitleSource::External { id: simple.clone() }));
+        assert_eq!(selection.burn_in, next_burn_in, "auto={auto}");
+    }
 }
 
 #[tokio::test]
@@ -1284,6 +1334,38 @@ async fn real_ffmpeg_ram_pipe_transcodes_avi_and_remuxes_without_temp_files() {
         body.len()
     );
 
+    // A player without an H.264 decoder gets the same mode over HTTP and WebSocket.
+    let caps = "X-WabooCast-Video-Caps: hevc:main:41:1920:1088\r\n";
+    let caps_range = format!("{caps}Range: bytes=100-\r\n");
+    for (extra, expected) in [("", "direct"), (caps, "transcode"), (&caps_range, "direct")] {
+        let request = format!(
+            "HEAD /api/media/{mp4_id} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n{extra}Connection: close\r\n\r\n"
+        );
+        let (h, _) = send_http(addr, request.as_bytes()).await;
+        let converted = h.to_ascii_lowercase().contains("x-waboocast-stream-mode: transcode");
+        assert_eq!(converted, expected == "transcode", "{h}");
+    }
+    for (extra, expected) in [("", "direct"), (caps, "transcode")] {
+        let mut ws = WsTestClient::connect_with(addr, &token, extra).await;
+        let state = ws.read_text_json().await;
+        assert_eq!(state["queue"]["items"][1]["stream_mode"], expected, "{state}");
+    }
+
+    // Recovery from an audio failure re-encodes the MP3 that a conversion would copy.
+    // HTTP/1.0 avoids chunked framing in the saved file.
+    let recovered = TestDir::new("audio_recovery");
+    for (query, codec) in [("mode=transcode", "mp3"), ("mode=transcode&audio_codec=aac", "aac")] {
+        let request = format!(
+            "GET /api/media/{avi_id}?{query} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let (h, body) = send_http_bytes(addr, request.as_bytes()).await;
+        assert!(h.contains(" 200 OK"), "{h}");
+        let output = recovered.0.join(format!("{codec}.mp4"));
+        fs::write(&output, body).unwrap();
+        let info = media::probe_file(&output).await.expect("probe recovered stream");
+        assert_eq!(info.audio_tracks[0].codec, codec);
+    }
+
     // Zero temp files created on disk by the server.
     let files_after = fs::read_dir(&dir.0).expect("read dir").count();
     assert_eq!(files_after, files_before);
@@ -1355,6 +1437,12 @@ async fn subtitle_http_lifecycle_and_live_ws_toggle() {
     assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
     assert!(h.to_ascii_lowercase().contains("content-type: text/x-ssa"));
     assert_eq!(body, complex_ass);
+    for (query, status) in [("start_ms=1500", "200 OK"), ("start_ms=x", "400 Bad Request")] {
+        let path = format!("/api/subtitles/{ass_id}?{query}");
+        let (h, body) = authed_http(addr, "GET", &path, &token, None).await;
+        assert!(h.starts_with(&format!("HTTP/1.1 {status}")), "{h}");
+        assert_eq!(body.contains("0:00:00.00,0:00:00.50"), status == "200 OK", "{body}");
+    }
 
     // Reject unknown and non-UUID IDs with 404.
     for bad_id in [
@@ -1673,7 +1761,7 @@ async fn real_ffmpeg_video_thumbnail_cache_auth_and_eviction() {
         series_prefs: series::SeriesPrefsStore::in_memory(),
         thumbnails: thumbnails.clone(),
         auth: AuthState::new("314159".to_string()),
-        hw_encoder: HwEncoder::Libx264,
+        hw_encoder: tokio::sync::watch::channel(Some(HwEncoder::Libx264)).1,
         http_port: 8080,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

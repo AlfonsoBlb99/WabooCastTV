@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 const MEDIA_CHUNK_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioTrack {
     pub index: usize,
     pub codec: String,
@@ -23,7 +23,7 @@ pub struct AudioTrack {
     pub channels: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleTrack {
     pub index: usize,
     pub codec: String,
@@ -31,14 +31,14 @@ pub struct SubtitleTrack {
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chapter {
     pub start_ms: u64,
     pub end_ms: u64,
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub duration_ms: Option<u64>,
     pub format_name: Option<String>,
@@ -47,6 +47,8 @@ pub struct MediaInfo {
     pub video_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_pix_fmt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_transfer: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub audio_tracks: Vec<AudioTrack>,
@@ -54,6 +56,15 @@ pub struct MediaInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<Chapter>,
     pub direct_play: bool,
+}
+
+impl MediaInfo {
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref().map(str::to_ascii_lowercase).as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,6 +97,7 @@ struct FfprobeStream {
     codec_type: Option<String>,
     profile: Option<String>,
     pix_fmt: Option<String>,
+    color_transfer: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
@@ -219,6 +231,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
     let mut video_codec = None;
     let mut video_profile = None;
     let mut video_pix_fmt = None;
+    let mut color_transfer = None;
     let mut width = None;
     let mut height = None;
     let mut audio_tracks = Vec::new();
@@ -239,6 +252,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
                     video_codec = Some(codec);
                     video_profile = stream.profile.filter(|s| !s.is_empty());
                     video_pix_fmt = stream.pix_fmt.filter(|s| !s.is_empty());
+                    color_transfer = stream.color_transfer.filter(|s| !s.is_empty());
                     width = stream.width;
                     height = stream.height;
                 }
@@ -304,6 +318,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
         video_codec,
         video_profile,
         video_pix_fmt,
+        color_transfer,
         width,
         height,
         audio_tracks,
@@ -324,7 +339,7 @@ pub async fn probe_file(path: &Path) -> Option<MediaInfo> {
             "-show_entries",
             concat!(
                 "format=format_name,duration:",
-                "stream=index,codec_name,codec_type,profile,pix_fmt,width,height,channels:",
+                "stream=index,codec_name,codec_type,profile,pix_fmt,color_transfer,width,height,channels:",
                 "stream_tags:stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags"
             ),
             "--",

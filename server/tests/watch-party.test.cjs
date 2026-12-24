@@ -84,6 +84,34 @@ test("stale embedded subtitles cannot force burn-in on a new episode", () => {
   assert.equal(spec.url.includes("burn_in"), false);
 });
 
+test("supported ASS styles become WebVTT cues", () => {
+  const vtt = player().textToVtt(String.raw`[V4+ Styles]
+Format: Name, PrimaryColour, Italic, Alignment
+Style: Main,&H00FFFFFF,0,2
+Style: Alt,&H0000FFFF,-1,7
+Style: Dark,&H00000000,0,2
+[Events]
+Dialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,{\an8}A < B{\i1}, sí\N\Nfin
+Dialogue: 0,0:00:03.00,0:00:04.00,Alt,,0,0,0,,Hola{\i0} tío
+Dialogue: 0,0:00:05.00,0:00:06.00,Dark,,0,0,0,,Negro
+`, true);
+  assert.equal(vtt, `WEBVTT
+
+STYLE
+::cue(.cffff00) { color: #ffff00; }
+
+00:00:01.000 --> 00:00:02.000 line:0
+A &lt; B<i>, sí
+fin</i>
+
+00:00:03.000 --> 00:00:04.000 line:0 align:left
+<c.cffff00><i>Hola</i> tío</c>
+
+00:00:05.000 --> 00:00:06.000
+Negro
+`);
+});
+
 test("paused server seek in local mode keeps the player paused", () => {
   const p = player();
   p.playback.player_connected = false;
