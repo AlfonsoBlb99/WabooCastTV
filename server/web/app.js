@@ -597,6 +597,7 @@
       if (!resp.ok) return;
       state.externalSubtitles = await resp.json();
       renderSubtitles();
+      if (wp.active) wpRefreshStreamOrSubs();
     } catch {
       // Handled by apiFetch on 401.
     }
@@ -1722,6 +1723,9 @@
     wp.retrySubsAt = 0;
     el.wpVideo.querySelectorAll("track").forEach((tr) => {
       tr.track.removeEventListener("cuechange", wpRenderSubtitles);
+      // Clear the browser's active captions before detaching the track or replacing src.
+      for (const cue of Array.from(tr.track.activeCues || [])) tr.track.removeCue(cue);
+      tr.track.mode = "disabled";
       tr.remove();
     });
     el.wpSubtitles.replaceChildren();
@@ -1837,10 +1841,20 @@
     }
   }
 
+  function wpSubtitleFor(item) {
+    const source = state.subtitleState.source;
+    if (!source || !state.subtitleState.enabled) return null;
+    if (source.kind === "embedded") return source.media_id === item.id ? source : null;
+    if (source.kind !== "external" || !source.id) return null;
+    const track = state.externalSubtitles.find(track => track.id === source.id);
+    return track && (!track.media_id || track.media_id === item.id) ? source : null;
+  }
+
   async function wpLoadSidecarSubtitles() {
     const sub = state.subtitleState;
     const item = getCurrentItem();
-    if (!wp.active || !item || !sub.enabled || sub.burn_in || !sub.source) {
+    const source = item && wpSubtitleFor(item);
+    if (!wp.active || sub.burn_in || !source) {
       wpClearSubTrack();
       return;
     }
@@ -1849,13 +1863,9 @@
     wpClearSubTrack();
     wp.subKey = key;
 
-    let url = "";
-    if (sub.source.kind === "external" && sub.source.id) {
-      url = "/api/subtitles/" + encodeURIComponent(sub.source.id);
-    } else if (sub.source.kind === "embedded" && sub.source.media_id === item.id) {
-      url = "/api/media/" + encodeURIComponent(item.id) + "/subtitles/" + encodeURIComponent(sub.source.track_index);
-    }
-    if (!url) return;
+    const url = source.kind === "external"
+      ? "/api/subtitles/" + encodeURIComponent(source.id)
+      : "/api/media/" + encodeURIComponent(item.id) + "/subtitles/" + encodeURIComponent(source.track_index);
     const request = new AbortController();
     wp.subRequest = request;
     try {
@@ -1866,7 +1876,7 @@
       const isAss = Boolean(sub.ass) || text.includes("[Script Info]") || text.includes("\nDialogue:");
       const vtt = textToVtt(text, isAss);
       const blobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt;charset=utf-8" }));
-      if (!wp.active || wp.subKey !== key) {
+      if (!wp.active || wp.subKey !== key || getCurrentItem()?.id !== item.id) {
         URL.revokeObjectURL(blobUrl);
         return;
       }
@@ -1874,7 +1884,6 @@
       const track = document.createElement("track");
       track.kind = "subtitles";
       track.label = "Subtítulos";
-      track.default = true;
       track.src = blobUrl;
       const offset = wp.segmentStartMs / 1000;
       track.addEventListener("load", () => {
@@ -1900,8 +1909,7 @@
   function wpBuildStreamSpec(item, startMs, forceTranscode) {
     const sub = state.subtitleState;
     const audioTrack = Math.max(0, Number(state.playback.audio_track || 0));
-    const burnIn = Boolean(sub.enabled && sub.burn_in && sub.source &&
-      (sub.source.kind === "external" || sub.source.media_id === item.id));
+    const burnIn = Boolean(sub.burn_in && wpSubtitleFor(item));
     const params = new URLSearchParams();
 
     if (audioTrack > 0) params.set("audio_track", String(audioTrack));
@@ -1940,6 +1948,7 @@
     const request = wp.loadRequest = {};
     el.wpVideo.onloadedmetadata = null;
 
+    if (!item || wp.itemId !== item.id) wpClearSubTrack();
     wp.itemId = item?.id ?? null;
     if (!item || !state.token) {
       wp.loading = false;
@@ -1949,7 +1958,6 @@
       el.wpVideo.load();
       wp.streamKey = "";
       wp.segmentStartMs = 0;
-      wpClearSubTrack();
       return;
     }
     const spec = wpBuildStreamSpec(item, startMs, forceTranscode);
@@ -1998,7 +2006,7 @@
       wpSetBadge("Sin archivo");
       return;
     }
-    if (wp.itemId === item.id) wpLoadSidecarSubtitles();
+    if (!wp.loading && wp.itemId === item.id) wpLoadSidecarSubtitles();
     wpSync();
   }
 
@@ -2056,7 +2064,7 @@
     }
     const changed = wp.itemId !== item.id;
     if (changed) wp.forceTranscode = false;
-    if (wp.retrySubsAt && performance.now() >= wp.retrySubsAt) wpLoadSidecarSubtitles();
+    if (!changed && !wp.loading && wp.retrySubsAt && performance.now() >= wp.retrySubsAt) wpLoadSidecarSubtitles();
     const desiredSpec = wpBuildStreamSpec(item, getEstimatedWanboMs(), wp.forceTranscode);
     if (desiredSpec.key !== wp.streamKey) {
       wpLoadStream(item, pb.player_connected ? getEstimatedWanboMs() : (changed ? 0 : wpCurrentPositionMs()), wp.forceTranscode);
