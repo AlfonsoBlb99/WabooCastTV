@@ -268,7 +268,16 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- Netflix-style floating Skip Intro overlay -->
+        <com.waboocast.tv.SkipSticker
+            android:id="@+id/skipSticker"
+            android:layout_width="224dp"
+            android:layout_height="112dp"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="32dp"
+            android:layout_marginBottom="44dp"
+            android:elevation="16dp"
+            android:importantForAccessibility="no"
+            android:visibility="gone" />
         <Button
             android:id="@+id/btnSkipIntro"
             android:layout_width="wrap_content"

@@ -35,4 +35,5 @@
     <string name="dialog_audio_title">Pista de audio</string>
     <string name="dialog_subtitles_title">Subtítulos</string>
     <string name="subtitles_off">Desactivados</string>
+    <string name="skip_cheer" translatable="false">Skip!</string>
 </resources>

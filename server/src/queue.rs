@@ -12,9 +12,11 @@ use tokio::task::JoinSet;
 use crate::media::{self, MediaInfo};
 use crate::series;
 
+mod probe_cache;
+use probe_cache::ProbeCache;
+
 const BROADCAST_CAPACITY: usize = 64;
 const MAX_CONCURRENT_PROBES: usize = 4;
-const MAX_PROBE_CACHE_ENTRIES: usize = 256;
 
 pub type ProbeCacheKey = (PathBuf, u64, u128);
 
@@ -39,16 +41,19 @@ struct QueueItem {
     probing: bool,
 }
 
+pub(crate) fn stream_mode(
+    media: Option<&MediaInfo>,
+    query: &crate::transcode::StreamQuery,
+) -> &'static str {
+    match crate::transcode::decide_strategy(media, query) {
+        crate::transcode::StreamStrategy::Direct => "direct",
+        crate::transcode::StreamStrategy::Remux { .. } => "remux",
+        crate::transcode::StreamStrategy::Transcode { .. } => "transcode",
+    }
+}
+
 impl QueueItem {
     fn to_public(&self) -> PublicQueueItem {
-        let stream_mode = match crate::transcode::decide_strategy(
-            self.media.as_deref(),
-            &crate::transcode::StreamQuery::default(),
-        ) {
-            crate::transcode::StreamStrategy::Direct => "direct",
-            crate::transcode::StreamStrategy::Remux { .. } => "remux",
-            crate::transcode::StreamStrategy::Transcode { .. } => "transcode",
-        };
         PublicQueueItem {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -56,7 +61,7 @@ impl QueueItem {
             size_bytes: self.size_bytes,
             media: self.media.clone(),
             thumbnail_url: format!("/api/media/{}/thumbnail", self.id),
-            stream_mode,
+            stream_mode: stream_mode(self.media.as_deref(), &Default::default()),
             probing: self.probing,
         }
     }
@@ -97,7 +102,7 @@ pub struct QueueState {
 
 struct QueueInner {
     data: RwLock<QueueData>,
-    probe_cache: RwLock<HashMap<ProbeCacheKey, Option<Arc<MediaInfo>>>>,
+    probe_cache: Arc<ProbeCache>,
     probe_permits: Arc<Semaphore>,
     tx: broadcast::Sender<QueueSnapshot>,
 }
@@ -118,14 +123,22 @@ impl QueueData {
         }
     }
 
-    fn commit(&mut self) -> QueueSnapshot {
+    fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    fn commit(&mut self) -> QueueSnapshot {
+        self.bump_revision();
         self.snapshot()
     }
 }
 
 impl QueueState {
     pub fn new() -> Self {
+        Self::with_cache_file(probe_cache::default_file())
+    }
+
+    fn with_cache_file(cache_file: Option<PathBuf>) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             inner: Arc::new(QueueInner {
@@ -134,7 +147,7 @@ impl QueueState {
                     current_id: None,
                     revision: 0,
                 }),
-                probe_cache: RwLock::new(HashMap::new()),
+                probe_cache: Arc::new(ProbeCache::new(cache_file)),
                 probe_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
                 tx,
             }),
@@ -224,7 +237,9 @@ impl QueueState {
         paths: &[PathBuf],
     ) -> Result<(QueueSnapshot, Vec<(String, PathBuf, ProbeCacheKey)>, Vec<(String, PathBuf)>), String> {
         let paths_owned = paths.to_vec();
+        let cache = Arc::clone(&self.inner.probe_cache);
         let validated_files = tokio::task::spawn_blocking(move || {
+            cache.ensure_loaded();
             let mut out = Vec::with_capacity(paths_owned.len());
             for path in &paths_owned {
                 out.push(validate_and_canonicalize(path)?);
@@ -239,11 +254,7 @@ impl QueueState {
         let mut added_pairs = Vec::with_capacity(validated_files.len());
 
         {
-            let cache = self
-                .inner
-                .probe_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = &self.inner.probe_cache;
             for validated in validated_files {
                 let id = generate_uuid_v4()
                     .map_err(|err| format!("failed to generate UUID: {err}"))?;
@@ -253,7 +264,7 @@ impl QueueState {
                     validated.modified_ns,
                 );
                 let (media, probing) = match cache.get(&key) {
-                    Some(cached) => (cached.clone(), false),
+                    Some(cached) => (Some(cached), false),
                     None => {
                         pending_probes.push((id.clone(), validated.path.clone(), key));
                         (None, true)
@@ -310,16 +321,8 @@ impl QueueState {
         broadcast: bool,
     ) -> bool {
         let info = info.map(Arc::new);
-        if info.is_some() {
-            let mut cache = self
-                .inner
-                .probe_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= MAX_PROBE_CACHE_ENTRIES && !cache.contains_key(&key) {
-                cache.clear();
-            }
-            cache.insert(key, info.clone());
+        if let Some(info) = &info {
+            self.inner.probe_cache.insert(key, Arc::clone(info));
         }
         let mut data = self.inner.data.write().unwrap_or_else(|e| e.into_inner());
         let mut found = false;
@@ -330,9 +333,9 @@ impl QueueState {
         }
         let is_current = found && data.current_id.as_deref() == Some(id);
         if found {
-            let snap = data.commit();
+            data.bump_revision();
             if (broadcast || is_current) && self.inner.tx.receiver_count() > 0 {
-                let _ = self.inner.tx.send(snap);
+                let _ = self.inner.tx.send(data.snapshot());
             }
         }
         is_current
@@ -340,7 +343,9 @@ impl QueueState {
 
     pub async fn add_files(&self, paths: &[PathBuf]) -> Result<QueueSnapshot, String> {
         let paths_owned = paths.to_vec();
+        let cache = Arc::clone(&self.inner.probe_cache);
         let validated_files = tokio::task::spawn_blocking(move || {
+            cache.ensure_loaded();
             let mut out = Vec::with_capacity(paths_owned.len());
             for path in &paths_owned {
                 out.push(validate_and_canonicalize(path)?);
@@ -353,11 +358,7 @@ impl QueueState {
         let mut probed = vec![None; validated_files.len()];
         let mut to_probe: Vec<(usize, ProbeCacheKey)> = Vec::new();
         {
-            let cache = self
-                .inner
-                .probe_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = &self.inner.probe_cache;
             for (idx, validated) in validated_files.iter().enumerate() {
                 let key = (
                     validated.path.clone(),
@@ -365,7 +366,7 @@ impl QueueState {
                     validated.modified_ns,
                 );
                 if let Some(cached) = cache.get(&key) {
-                    probed[idx] = cached.clone();
+                    probed[idx] = Some(cached);
                 } else {
                     to_probe.push((idx, key));
                 }
@@ -383,25 +384,12 @@ impl QueueState {
                 });
             }
 
-            let mut fresh_entries = Vec::new();
             while let Some(joined) = join_set.join_next().await {
                 if let Ok((idx, key, info)) = joined {
-                    probed[idx] = info.clone();
-                    if info.is_some() { fresh_entries.push((key, info)); }
-                }
-            }
-
-            if !fresh_entries.is_empty() {
-                let mut cache = self
-                    .inner
-                    .probe_cache
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cache.len() + fresh_entries.len() > MAX_PROBE_CACHE_ENTRIES {
-                    cache.clear();
-                }
-                for (key, info) in fresh_entries.into_iter().take(MAX_PROBE_CACHE_ENTRIES) {
-                    cache.insert(key, info);
+                    if let Some(info) = &info {
+                        self.inner.probe_cache.insert(key, Arc::clone(info));
+                    }
+                    probed[idx] = info;
                 }
             }
         }
@@ -778,6 +766,77 @@ mod tests {
             "probing completion must advance revision so final broadcast_snapshot is not dropped"
         );
         assert!(!snap1.items[1].probing);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_results_are_emitted_only_on_request_and_with_the_latest_revision() {
+        let dir = std::env::temp_dir().join(format!("waboocast_emit_{}", generate_uuid_v4().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let files = ["1.mp4", "2.mp4", "3.mp4"].map(|name| dir.join(name));
+        for file in &files {
+            fs::write(file, b"x").unwrap();
+        }
+        let q = QueueState::new();
+        let (start, pending, _) = q.enqueue_files_fast(&files).await.unwrap();
+        let mut rx = q.subscribe();
+
+        let probe = |i: usize, broadcast| {
+            let (id, _, key) = pending[i].clone();
+            q.update_probed_item(&id, key, None, broadcast)
+        };
+        assert!(!probe(1, false));
+        assert!(rx.try_recv().is_err());
+
+        assert!(!probe(2, true));
+        let sent = rx.try_recv().unwrap();
+        assert_eq!(sent.revision, start.revision + 2);
+        assert!(sent.items[0].probing && !sent.items[1].probing && !sent.items[2].probing);
+
+        // The current item is always emitted.
+        assert!(probe(0, false));
+        assert_eq!(rx.try_recv().unwrap(), q.snapshot());
+
+        // A removed item changes nothing.
+        q.remove(&pending[1].0).unwrap();
+        let _ = rx.try_recv();
+        let before = q.snapshot();
+        assert!(!probe(1, true));
+        assert_eq!(q.snapshot(), before);
+        assert!(rx.try_recv().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_is_reused_after_a_restart_until_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("waboocast_restart_{}", generate_uuid_v4().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("ep1.mp4");
+        let cache_file = dir.join("cache.jsonl");
+        fs::write(&video, b"one").unwrap();
+        let info = media::parse_ffprobe_json(r#"{"format":{"format_name":"mp4"}}"#).unwrap();
+
+        let session = |expect_cached: bool| {
+            let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+            runtime.block_on(async {
+                let q = QueueState::with_cache_file(Some(cache_file.clone()));
+                let (snap, mut pending, _) =
+                    q.enqueue_files_fast(std::slice::from_ref(&video)).await.unwrap();
+                assert_eq!(pending.is_empty(), expect_cached);
+                assert_eq!(snap.items[0].probing, !expect_cached);
+                assert_eq!(snap.items[0].media.as_deref(), expect_cached.then_some(&info));
+                if let Some((id, _, key)) = pending.pop() {
+                    q.update_probed_item(&id, key, Some(info.clone()), false);
+                }
+            });
+        };
+        session(false);
+        session(true);
+        fs::write(&video, b"changed").unwrap();
+        session(false);
+        session(true);
 
         let _ = fs::remove_dir_all(&dir);
     }

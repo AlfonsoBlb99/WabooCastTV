@@ -8,6 +8,43 @@ import org.junit.Test
 
 class ServerProtocolTest {
     @Test
+    fun tvProofUsesUncompressedP256AndSignsTheServerChallenge() {
+        val pair = java.security.KeyPairGenerator.getInstance("EC").apply {
+            initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val challenge = "ab".repeat(32)
+        val proof = TvIdentity.proof(pair, challenge)
+        fun bytes(field: String): ByteArray {
+            val values = proof.getJSONArray(field)
+            return ByteArray(values.length()) { values.getInt(it).toByte() }
+        }
+        assertTrue(pair.public.encoded.takeLast(65).toByteArray().contentEquals(bytes("key")))
+        val verifier = java.security.Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(pair.public)
+        verifier.update("WabooCast-TV-v1:$challenge".toByteArray())
+        assertTrue(verifier.verify(bytes("signature")))
+    }
+
+    @Test
+    fun onlyConvertedMediaAdvancesGeneration() {
+        val session = PlaybackSession("tv")
+        assertEquals("a", session.streamUrl("a", 100, false))
+        assertEquals("a?session=tv&stream_gen=1", session.streamUrl("a", 0, true))
+        assertEquals("a?mode=remux&start_ms=100&session=tv&stream_gen=2#x",
+            session.streamUrl("a?mode=remux#x", 100, true))
+    }
+
+    @Test
+    fun rapidSeeksUsePendingTargetAndFlushOnce() {
+        val queue = SeekQueue()
+        queue.add(5000, 10000, 30000)
+        queue.add(5100, 10000, 30000)
+        queue.add(5200, -10000, 30000)
+        assertEquals(15000L, queue.take())
+        assertNull(queue.take())
+    }
+
+    @Test
     fun nonSeekableDirectFileNeedsExplicitRemuxForServerSeek() {
         val original = "http://host/api/media/episode?audio_track=1"
         val remux = ServerProtocol.remuxUrl(original)
@@ -19,6 +56,29 @@ class ServerProtocolTest {
     fun lowMemoryDoesNotDependOnVendorFlag() {
         assertTrue(ServerProtocol.constrainedMemory(false, 960L shl 20, 256L shl 20))
         assertTrue(!ServerProtocol.constrainedMemory(false, 4096L shl 20, 256L shl 20))
+    }
+
+    @Test
+    fun localAssCanSwitchWithoutReloadingMedia3Sidecars() {
+        assertTrue(ServerProtocol.overlayOnlyChange(null, "a#ass"))
+        assertTrue(ServerProtocol.overlayOnlyChange("a#ass", "b#ass"))
+        assertTrue(ServerProtocol.overlayOnlyChange("a#ass", null))
+        assertTrue(!ServerProtocol.overlayOnlyChange("a#ass", "a#ass"))
+        assertTrue(!ServerProtocol.overlayOnlyChange("a#ass", "b.srt"))
+        assertTrue(!ServerProtocol.overlayOnlyChange("a.srt", "b#ass"))
+    }
+
+    @Test
+    fun fallbackUsesServerForEmbeddedAndExternalAssOnly() {
+        val embedded = SubtitleSelection(true, SubtitleSource.Embedded("episode", 4), ass = true)
+        val external = embedded.copy(source = SubtitleSource.External("sub"))
+        for (track in listOf(embedded, external)) {
+            val safe = ServerProtocol.forPlayback(track, true)
+            assertTrue(ServerProtocol.burnInStream(ServerProtocol.mediaUrl("http://host", "episode", safe)))
+            assertEquals(track, ServerProtocol.forPlayback(safe, false))
+            assertTrue(!ServerProtocol.forPlayback(track.copy(enabled = false), true).burnIn)
+            assertTrue(!ServerProtocol.forPlayback(track.copy(ass = false), true).burnIn)
+        }
     }
 
     @Test
@@ -46,6 +106,10 @@ class ServerProtocolTest {
         val burn = "$direct?sub_track=2&burn_in=true&audio_track=1"
         assertEquals("$burn&start_ms=25100", ServerProtocol.segmentUrl(burn, 25100))
         assertEquals(burn, ServerProtocol.segmentUrl(burn, 0))
+        assertEquals(
+            "http://pc/api/subtitles/s1?start_ms=25100#ass",
+            ServerProtocol.segmentUrl("http://pc/api/subtitles/s1#ass", 25100, true),
+        )
         assertEquals(direct, ServerProtocol.segmentUrl(direct, 25100))
     }
 
@@ -78,6 +142,11 @@ class ServerProtocolTest {
         assertTrue(ServerProtocol.normalizeServerUrl("   ").isFailure)
         assertTrue(ServerProtocol.normalizeServerUrl("ftp://192.168.1.10:21").isFailure)
         assertTrue(ServerProtocol.normalizeServerUrl("http://").isFailure)
+        assertTrue(ServerProtocol.normalizeServerUrl("http://example.org").isFailure)
+        assertTrue(ServerProtocol.normalizeServerUrl("http://203.0.113.1").isFailure)
+        assertTrue(ServerProtocol.normalizeServerUrl("https://example.org").isSuccess)
+        assertTrue(ServerProtocol.normalizeServerUrl("http://tv.local").isSuccess)
+        assertTrue(ServerProtocol.normalizeServerUrl("https://user@example.org").isFailure)
     }
 
     @Test

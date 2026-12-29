@@ -41,7 +41,8 @@ pub struct SubtitlePrefUpdate {
     pub title: Option<String>,
     pub format: Option<String>,
     pub track_order: Option<usize>,
-    pub burn_in: bool,
+    /// None when the server chose, so each episode is inspected again.
+    pub burn_in: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +142,7 @@ impl SeriesPrefsStore {
                 entry.sub_title = update.title.as_deref().and_then(normalize_title);
                 entry.sub_format = update.format;
                 entry.sub_track_order = update.track_order;
-                entry.sub_burn_in = Some(update.burn_in);
+                entry.sub_burn_in = update.burn_in;
             }
             self.inner.persist_path.as_ref().map(|_| map.clone())
         };

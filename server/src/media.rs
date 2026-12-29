@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 const MEDIA_CHUNK_BYTES: usize = 256 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioTrack {
     pub index: usize,
     pub codec: String,
@@ -23,7 +23,7 @@ pub struct AudioTrack {
     pub channels: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleTrack {
     pub index: usize,
     pub codec: String,
@@ -31,14 +31,14 @@ pub struct SubtitleTrack {
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chapter {
     pub start_ms: u64,
     pub end_ms: u64,
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaInfo {
     pub duration_ms: Option<u64>,
     pub format_name: Option<String>,
@@ -47,6 +47,8 @@ pub struct MediaInfo {
     pub video_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_pix_fmt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_transfer: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub audio_tracks: Vec<AudioTrack>,
@@ -54,6 +56,15 @@ pub struct MediaInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<Chapter>,
     pub direct_play: bool,
+}
+
+impl MediaInfo {
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref().map(str::to_ascii_lowercase).as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,6 +97,7 @@ struct FfprobeStream {
     codec_type: Option<String>,
     profile: Option<String>,
     pix_fmt: Option<String>,
+    color_transfer: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
@@ -219,6 +231,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
     let mut video_codec = None;
     let mut video_profile = None;
     let mut video_pix_fmt = None;
+    let mut color_transfer = None;
     let mut width = None;
     let mut height = None;
     let mut audio_tracks = Vec::new();
@@ -239,6 +252,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
                     video_codec = Some(codec);
                     video_profile = stream.profile.filter(|s| !s.is_empty());
                     video_pix_fmt = stream.pix_fmt.filter(|s| !s.is_empty());
+                    color_transfer = stream.color_transfer.filter(|s| !s.is_empty());
                     width = stream.width;
                     height = stream.height;
                 }
@@ -304,6 +318,7 @@ pub fn parse_ffprobe_json(json: &str) -> Result<MediaInfo, String> {
         video_codec,
         video_profile,
         video_pix_fmt,
+        color_transfer,
         width,
         height,
         audio_tracks,
@@ -319,12 +334,13 @@ pub async fn probe_file(path: &Path) -> Option<MediaInfo> {
         .args([
             "-v",
             "quiet",
+            "-protocol_whitelist", "file,pipe",
             "-print_format",
             "json",
             "-show_entries",
             concat!(
                 "format=format_name,duration:",
-                "stream=index,codec_name,codec_type,profile,pix_fmt,width,height,channels:",
+                "stream=index,codec_name,codec_type,profile,pix_fmt,color_transfer,width,height,channels:",
                 "stream_tags:stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags"
             ),
             "--",
@@ -352,6 +368,16 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("m4a") => "audio/mp4",
+        Some("ts" | "mts" | "m2ts") => "video/mp2t",
+        Some("mpg" | "mpeg" | "vob") => "video/mpeg",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("asf") => "video/x-ms-asf",
+        Some("flv") => "video/x-flv",
+        Some("ogv") => "video/ogg",
+        Some("3gp") => "video/3gpp",
+        Some("3g2") => "video/3gpp2",
         Some("mkv") => "video/x-matroska",
         Some("avi") => "video/x-msvideo",
         Some("webm") => "video/webm",
@@ -374,7 +400,7 @@ pub enum RangeOutcome {
 /// Non-bytes units, multi-range headers, and malformed syntax fall back to `RangeOutcome::Full`.
 pub fn parse_byte_range(header_value: &str, file_len: u64) -> RangeOutcome {
     let trimmed = header_value.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    if !trimmed.as_bytes().get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"bytes=")) {
         return RangeOutcome::Full;
     }
     let spec = trimmed[6..].trim();
@@ -567,6 +593,14 @@ pub async fn serve_file_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_containers_have_mime_types() {
+        for ext in ["MOV", "MTS", "m2ts", "ts", "mpg", "mpeg", "vob", "wmv", "asf", "flv", "ogv", "3gp", "3g2"] {
+            assert!(content_type_for_path(Path::new(&format!("clip.{ext}"))).starts_with("video/"));
+        }
+        assert_eq!(content_type_for_path(Path::new("clip.m4a")), "audio/mp4");
+    }
 
     #[test]
     fn parse_ffprobe_4k_hevc_mkv_with_multi_audio_and_subtitles() {

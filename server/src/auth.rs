@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+pub mod tv;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -21,7 +22,17 @@ pub struct AuthState {
     inner: Arc<AuthInner>,
 }
 
+struct Ticket {
+    key: String,
+    owner: String,
+    path: String,
+    expires: Instant,
+}
+
 struct AuthInner {
+    tv: tv::TrustedTv,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    tickets: Mutex<VecDeque<Ticket>>,
     pin: String,
     tokens: RwLock<HashSet<String>>,
     attempts: Mutex<PinAttempts>,
@@ -35,11 +46,13 @@ struct PinAttempts {
 
 #[derive(Deserialize)]
 pub struct PairRequest {
+    tv_key: Option<Vec<u8>>,
     pin: String,
 }
 
 #[derive(Serialize)]
 pub struct PairResponse {
+    remembered: bool,
     token: String,
 }
 
@@ -55,6 +68,10 @@ struct ErrorResponse {
 }
 
 impl AuthState {
+    pub fn shutdown_listener(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.inner.shutdown.subscribe()
+    }
+
     pub fn new(pin: String) -> Self {
         Self::with_lockout(pin, PIN_LOCKOUT_DURATION)
     }
@@ -66,6 +83,9 @@ impl AuthState {
     pub fn with_lockout(pin: String, lockout_duration: Duration) -> Self {
         Self {
             inner: Arc::new(AuthInner {
+                tv: tv::TrustedTv::default(),
+                shutdown: tokio::sync::watch::channel(false).0,
+                tickets: Mutex::new(VecDeque::new()),
                 pin,
                 tokens: RwLock::new(HashSet::new()),
                 attempts: Mutex::new(PinAttempts {
@@ -232,7 +252,18 @@ pub async fn pair_handler(
     match auth.issue_token() {
         Ok((token, active)) => {
             println!("Client paired successfully (active sessions: {active})");
-            (StatusCode::OK, Json(PairResponse { token })).into_response()
+            let remembered = if let Some(key) = payload.tv_key {
+                match tv::remember(&key).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!("Could not remember TV: {err}");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            (StatusCode::OK, Json(PairResponse { token, remembered })).into_response()
         }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -304,21 +335,72 @@ pub async fn logout_handler(State(auth): State<AuthState>, req: Request) -> Resp
     (StatusCode::OK, Json(LogoutResponse { ok: true })).into_response()
 }
 
-pub async fn require_auth(
+// Browser media elements and WebSockets cannot attach an Authorization header.
+// Only the bearer-authenticated client can mint these narrowly scoped grants.
+pub async fn issue_ticket(
     State(auth): State<AuthState>,
+    axum::extract::Path(resource): axum::extract::Path<String>,
     req: Request,
-    next: Next,
 ) -> Response {
-    let token = extract_bearer_token(&req).or_else(|| {
-        if req.uri().path() == "/ws" {
-            extract_query_token(&req)
-        } else {
-            None
-        }
+    let Some(owner) = extract_bearer_token(&req) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let (path, ttl) = if resource == "ws" {
+        ("/ws".to_owned(), 30)
+    } else if crate::queue::is_valid_uuid(&resource) {
+        (format!("/api/media/{resource}"), 4 * 3600)
+    } else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(key) = generate_token() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut tickets = auth.inner.tickets.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    tickets.retain(|t| t.expires > now);
+    if tickets.len() >= 512 {
+        tickets.pop_front();
+    }
+    tickets.push_back(Ticket {
+        key: key.clone(),
+        owner: owner.to_owned(),
+        path,
+        expires: now + Duration::from_secs(ttl),
     });
+    ([(header::CACHE_CONTROL, "no-store")], key).into_response()
+}
 
-    match token {
+fn valid_ticket(auth: &AuthState, req: &Request) -> bool {
+    if req.method() != axum::http::Method::GET {
+        return false;
+    }
+    let Some(key) = extract_query_token(req) else {
+        return false;
+    };
+    if key.len() != TOKEN_BYTES * 2 {
+        return false;
+    }
+    let mut tickets = auth.inner.tickets.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = tickets.iter().position(|t| {
+        t.path == req.uri().path()
+            && t.expires > Instant::now()
+            && constant_time_eq(t.key.as_bytes(), key.as_bytes())
+    }) else {
+        return false;
+    };
+    if !auth.verify_token(&tickets[i].owner) {
+        return false;
+    }
+    if req.uri().path() == "/ws" {
+        tickets.remove(i);
+    }
+    true
+}
+
+pub async fn require_auth(State(auth): State<AuthState>, req: Request, next: Next) -> Response {
+    match extract_bearer_token(&req) {
         Some(t) if auth.verify_token(t) => next.run(req).await,
+        None if valid_ticket(&auth, &req) => next.run(req).await,
         _ => (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -327,4 +409,20 @@ pub async fn require_auth(
         )
             .into_response(),
     }
+}
+
+pub async fn shutdown_handler(
+    State(auth): State<AuthState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> StatusCode {
+    if !is_loopback_ip(peer.ip())
+        || !headers
+            .get("x-waboo-shutdown")
+            .is_some_and(|v| v == "confirmed")
+    {
+        return StatusCode::FORBIDDEN;
+    }
+    auth.inner.shutdown.send_replace(true);
+    StatusCode::ACCEPTED
 }

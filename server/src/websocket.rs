@@ -1,10 +1,11 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::Uri;
+use axum::http::{HeaderMap, Uri};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::capabilities::VideoCaps;
 use crate::playback::{
     self, PlaybackCommand, PlaybackReport, PlaybackState, PlaybackStateEvent, PlaybackStateStore,
 };
@@ -130,6 +131,7 @@ impl Drop for WsSessionGuard {
 pub(super) async fn ws_handler(
     ws: WebSocketUpgrade,
     uri: Uri,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     let is_player = is_player_ws_query(uri.query());
@@ -137,7 +139,8 @@ pub(super) async fn ws_handler(
         && uri
             .query()
             .is_some_and(|q| q.split('&').any(|pair| pair == "queue=current"));
-    ws.on_upgrade(move |socket| handle_socket(socket, state, is_player, current_only))
+    let caps = VideoCaps::from_headers(&headers);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, is_player, current_only, caps))
 }
 
 // A stalled peer must not indefinitely retain its player session.
@@ -157,6 +160,7 @@ async fn send_queue_state(
     socket: &mut WebSocket,
     mut snapshot: QueueSnapshot,
     current_only: bool,
+    caps: Option<&VideoCaps>,
 ) -> bool {
     // Bind audio to its episode so a separate command cannot overtake the queue.
     snapshot.audio_track = snapshot
@@ -170,6 +174,9 @@ async fn send_queue_state(
             .filter(|item| snapshot.current_id.as_ref() == Some(&item.id))
             .cloned()
             .collect();
+    }
+    if let Some(caps) = caps {
+        caps.apply_to_queue(&mut snapshot);
     }
     let Ok(text) = serde_json::to_string(&QueueEvent::QueueState { queue: snapshot }) else {
         return false;
@@ -212,6 +219,7 @@ async fn handle_socket(
     state: AppState,
     is_player: bool,
     current_only: bool,
+    caps: Option<VideoCaps>,
 ) {
     let queue = state.queue.clone();
     let subtitles = state.subtitles.clone();
@@ -224,7 +232,7 @@ async fn handle_socket(
     let mut playback_cmd_rx = playback.subscribe_commands();
     let init_queue = queue.snapshot();
     let mut last_sent_queue_rev = init_queue.revision;
-    if !send_queue_state(&state, &mut socket, init_queue, current_only).await {
+    if !send_queue_state(&state, &mut socket, init_queue, current_only, caps.as_ref()).await {
         return;
     }
     if !send_subtitle_state(&mut socket, subtitles.selection()).await {
@@ -234,11 +242,19 @@ async fn handle_socket(
         return;
     }
 
+    let mut shutdown = state.auth.shutdown_listener();
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(2));
     heartbeat.tick().await;
     let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _ = async { let _ = shutdown.wait_for(|requested| *requested).await; } => {
+                let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4001,
+                    reason: "Server stopped".into(),
+                }))).await;
+                break;
+            }
             _ = heartbeat.tick(), if session_guard.is_player => {
                 if last_seen.elapsed().as_secs() >= 5 ||
                     !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
@@ -252,14 +268,14 @@ async fn handle_socket(
                             continue;
                         }
                         last_sent_queue_rev = snapshot.revision;
-                        if !send_queue_state(&state, &mut socket, snapshot, current_only).await {
+                        if !send_queue_state(&state, &mut socket, snapshot, current_only, caps.as_ref()).await {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let snap = queue.snapshot();
                         last_sent_queue_rev = snap.revision;
-                        if !send_queue_state(&state, &mut socket, snap, current_only).await {
+                        if !send_queue_state(&state, &mut socket, snap, current_only, caps.as_ref()).await {
                             break;
                         }
                     }
@@ -393,7 +409,7 @@ async fn handle_socket(
                                 match subtitles.validate_selection(&selection, &queue) {
                                     Ok(()) => {
                                         let updated = subtitles.set_selection(selection);
-                                        record_subtitle_preference(&state, &updated);
+                                        record_subtitle_preference(&state, &updated, false);
                                     }
                                     Err((_, msg)) => {
                                         if !send_ws_error(&mut socket, &msg).await {

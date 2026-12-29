@@ -18,11 +18,6 @@ const MAX_EMBEDDED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_SUB_EXTRACTIONS: usize = 2;
 const BROADCAST_CAPACITY: usize = 64;
 
-const COMPLEX_ASS_TAGS: &[&str] = &[
-    "\\pos(", "\\move(", "\\t(", "\\fad(", "\\fade(", "\\clip(", "\\iclip(", "\\p1", "\\p2",
-    "\\fn", "\\k", "\\K", "\\kf", "\\ko", "\\org(",
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubtitleFormat {
@@ -152,6 +147,63 @@ fn shifted_srt(original: &str, offset: i64) -> String {
         out.push('\n');
     }
     out
+}
+
+fn ass_timestamp(t: &str) -> Option<i64> {
+    let mut parts = t.trim().splitn(3, ':');
+    let hours: u32 = parts.next()?.parse().ok()?;
+    let minutes: u32 = parts.next()?.parse().ok()?;
+    let (seconds, centis) = parts.next()?.split_once('.')?;
+    if centis.len() != 2 {
+        return None;
+    }
+    let seconds: u32 = seconds.parse().ok()?;
+    let centis: u32 = centis.parse().ok()?;
+    let total_seconds = (i64::from(hours) * 60 + i64::from(minutes)) * 60 + i64::from(seconds);
+    Some(total_seconds * 1000 + i64::from(centis) * 10)
+}
+
+fn shifted_ass(original: &str, offset: i64) -> String {
+    let stamp = |ms: i64| {
+        format!(
+            "{}:{:02}:{:02}.{:02}",
+            ms / 3600000,
+            ms / 60000 % 60,
+            ms / 1000 % 60,
+            ms / 10 % 100
+        )
+    };
+    let mut out = String::with_capacity(original.len());
+    for line in original.lines() {
+        let mut columns = line.splitn(4, ',');
+        let times = line.starts_with("Dialogue:").then(|| {
+            let layer = columns.next()?;
+            let start = ass_timestamp(columns.next()?)?;
+            let end = ass_timestamp(columns.next()?)?;
+            Some((layer, start + offset, end + offset, columns.next()?))
+        });
+        match times.flatten() {
+            Some((_, _, end, _)) if end <= 0 => continue,
+            Some((layer, start, end, rest)) => out.push_str(&format!(
+                "{layer},{},{},{rest}",
+                stamp(start.max(0)),
+                stamp(end)
+            )),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Rebases a sidecar onto an FFmpeg segment that starts at `start_ms`.
+pub fn segment_content(format: SubtitleFormat, content: &str, start_ms: u64) -> String {
+    let offset = -i64::try_from(start_ms).unwrap_or(i64::MAX);
+    match format {
+        _ if offset == 0 => content.to_owned(),
+        SubtitleFormat::Srt => shifted_srt(content, offset),
+        SubtitleFormat::Ass => shifted_ass(content, offset),
+    }
 }
 
 impl ExternalSubtitle {
@@ -291,98 +343,138 @@ pub fn detect_format(hint: Option<&str>, content: &str) -> Result<SubtitleFormat
     Err("unrecognized subtitle format (expected .srt or .ass)".to_string())
 }
 
-/// Returns true when an ASS script uses positioning, animations, vector drawings, karaoke,
-/// custom font overrides, or embedded `[Fonts]` that basic subtitle renderers drop.
-// Keep the fast path conservative. Media3 may ignore ASS style settings on TV.
-fn needs_libass_style(content: &str) -> bool {
-    let mut in_styles = false;
-    let mut fields = Vec::new();
+/// Opaque colour that stays legible on the caption background both players draw by default.
+fn is_readable_colour(value: &str) -> bool {
+    let parsed = match value.strip_prefix("&H") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    };
+    parsed.is_some_and(|abgr| {
+        let [a, b, g, r] = abgr.to_be_bytes().map(u32::from);
+        a == 0 && r * 299 + g * 587 + b * 114 >= 64_000
+    })
+}
+
+/// Numpad alignment of a style that Media3 and the web player can draw without libass.
+/// Media3 ignores `[V4 Styles]`, so those only qualify when they match the defaults.
+fn sidecar_style_alignment(fields: &[&str], values: &[&str], v4_plus: bool) -> Option<u8> {
+    if fields.len() != values.len() {
+        return None;
+    }
+    let mut alignment = 2;
+    for (key, &value) in fields.iter().zip(values) {
+        let number = value.parse::<f32>().ok();
+        let supported = match key.to_ascii_lowercase().as_str() {
+            "alignment" => {
+                alignment = value.parse().ok()?;
+                alignment == 2 || (v4_plus && (1..=9).contains(&alignment))
+            }
+            "primarycolour" => {
+                matches!(
+                    value.to_ascii_uppercase().trim_end_matches('&'),
+                    "&H00FFFFFF" | "&HFFFFFF" | "16777215" | "-1"
+                ) || (v4_plus && is_readable_colour(value))
+            }
+            "bold" | "italic" | "underline" => {
+                number == Some(0.0) || (v4_plus && matches!(value, "1" | "-1"))
+            }
+            "strikeout" | "angle" | "spacing" => number == Some(0.0),
+            "scalex" | "scaley" => number == Some(100.0),
+            "borderstyle" => value == "1",
+            _ => true,
+        };
+        if !supported {
+            return None;
+        }
+    }
+    Some(alignment)
+}
+
+/// Returns true when an ASS script needs libass: embedded fonts, effects, overrides or used
+/// styles that Media3 and the web player drop, or simultaneous lines they would draw on top
+/// of each other.
+pub fn is_complex_ass(content: &str) -> bool {
+    let mut section = "";
+    let mut fields: Vec<&str> = Vec::new();
+    let mut styles: HashMap<&str, Option<u8>> = HashMap::new();
+    let mut rows: [Vec<(i64, i64)>; 3] = Default::default();
+
     for line in content.lines().map(str::trim) {
         if line.starts_with('[') {
-            in_styles = line.eq_ignore_ascii_case("[V4+ Styles]")
-                || line.eq_ignore_ascii_case("[V4 Styles]");
+            if line.eq_ignore_ascii_case("[Fonts]") {
+                return true;
+            }
+            section = line;
             fields.clear();
-            continue;
-        }
-        if !in_styles {
-            continue;
-        }
-        if let Some(format) = line.strip_prefix("Format:") {
+        } else if let Some(format) = line.strip_prefix("Format:") {
             fields = format.split(',').map(str::trim).collect();
         } else if let Some(style) = line.strip_prefix("Style:") {
             let values: Vec<_> = style.split(',').map(str::trim).collect();
-            if fields.len() != values.len() {
+            let name = fields.iter().position(|f| f.eq_ignore_ascii_case("name"));
+            let Some(name) = name.and_then(|i| values.get(i)) else {
                 return true;
-            }
-            for (key, value) in fields.iter().zip(values) {
-                let custom = match key.to_ascii_lowercase().as_str() {
-                    "alignment" => value != "2",
-                    "primarycolour" => !matches!(
-                        value.to_ascii_uppercase().trim_end_matches('&'),
-                        "&H00FFFFFF" | "&HFFFFFF" | "16777215" | "-1"
-                    ),
-                    "bold" | "italic" | "underline" | "strikeout" | "angle" | "spacing" => {
-                        value.parse::<f32>().ok() != Some(0.0)
-                    }
-                    "scalex" | "scaley" => value.parse::<f32>().ok() != Some(100.0),
-                    "borderstyle" => value != "1",
-                    _ => false,
-                };
-                if custom {
-                    return true;
-                }
-            }
+            };
+            let v4_plus = section.eq_ignore_ascii_case("[V4+ Styles]");
+            styles.insert(name, sidecar_style_alignment(&fields, &values, v4_plus));
         }
     }
-    false
-}
 
-pub fn is_complex_ass(content: &str) -> bool {
-    if needs_libass_style(content) {
-        return true;
-    }
-    if content
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("[Fonts]"))
-    {
-        return true;
-    }
-
-    // Media3 renders basic styles. Preserve drawings, animations, overrides
-    // and effects that require libass.
     for line in content
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("Dialogue:"))
     {
-        let mut fields = line.splitn(10, ',');
-        if fields
-            .nth(8)
-            .is_some_and(|effect| !effect.trim().is_empty())
-        {
-            return true;
-        }
-    }
-    let mut rest = content;
-    while let Some(open) = rest.find('{') {
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
-            break;
+        let columns: Vec<_> = line.splitn(10, ',').collect();
+        let [_, start, end, style, _, _, _, _, effect, text] = columns[..] else {
+            continue;
         };
-        let block = &after_open[..close];
-        if COMPLEX_ASS_TAGS.iter().any(|tag| block.contains(tag))
-            || block.split('\\').skip(1).any(|tag| {
-                !matches!(
-                    tag.trim(),
-                    "i0" | "i1" | "b0" | "b1" | "u0" | "u1" | "s0" | "s1"
-                )
-            })
-        {
+        if !effect.trim().is_empty() {
             return true;
         }
-        rest = &after_open[close + 1..];
+        let style_alignment = match styles.get(style.trim()) {
+            Some(Some(alignment)) => *alignment,
+            None if styles.is_empty() => 2,
+            _ => return true,
+        };
+
+        let mut override_alignment = None;
+        let mut visible = false;
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('{') {
+            let Some((block, tail)) = after.split_once('}') else {
+                break;
+            };
+            visible |= !before.trim().is_empty();
+            for tag in block.split('\\').skip(1).map(str::trim) {
+                match tag.as_bytes() {
+                    [b'i' | b'b' | b'u' | b's', b'0' | b'1'] => {}
+                    // libass keeps the first \an of a line and Media3 the last one.
+                    [b'a', b'n', n @ b'1'..=b'9']
+                        if override_alignment.is_none_or(|a| a == n - b'0') =>
+                    {
+                        override_alignment = Some(n - b'0');
+                    }
+                    _ => return true,
+                }
+            }
+            rest = tail;
+        }
+        visible |= !rest.trim().is_empty();
+        if !visible {
+            continue;
+        }
+        let (Some(start), Some(end)) = (ass_timestamp(start), ass_timestamp(end)) else {
+            return true;
+        };
+        if start < end {
+            let row = (override_alignment.unwrap_or(style_alignment) - 1) / 3;
+            rows[usize::from(row)].push((start, end));
+        }
     }
 
-    false
+    rows.iter_mut().any(|row| {
+        row.sort_unstable();
+        row.windows(2).any(|pair| pair[1].0 < pair[0].1)
+    })
 }
 
 /// Escapes a filesystem path (including Windows `\\?\` verbatim canonical paths) for use
@@ -877,12 +969,7 @@ impl SubtitleState {
                     );
                 }
             } else if kind.is_file() {
-                let ext = path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v") {
+                if crate::media::content_type_for_path(&path).starts_with("video/") {
                     videos += 1;
                 }
                 candidates.push(path);
@@ -1121,7 +1208,7 @@ pub async fn extract_embedded_subtitle(
 
     let mut command = Command::new("ffmpeg");
     command.kill_on_drop(true)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
         .arg(path)
         .args([
             "-map",
@@ -1266,10 +1353,6 @@ mod tests {
     fn is_complex_ass_distinguishes_plain_and_styled_scripts() {
         let plain = "[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Simple line {\\i1}italic{\\i0}\n";
         assert!(!is_complex_ass(plain));
-        let style = "[V4+ Styles]\nFormat: Name, Alignment, PrimaryColour\nStyle: Default,2,&H00FFFFFF\n[Events]";
-        assert!(!is_complex_ass(style));
-        assert!(is_complex_ass(&style.replace(",2,", ",5,")));
-        assert!(is_complex_ass(&style.replace("FFFFFF", "00FFFF")));
         assert!(is_complex_ass(
             &plain.replace("0,,Simple", "0,Banner,Simple")
         ));
@@ -1294,6 +1377,74 @@ mod tests {
 
         let with_fonts = "[Script Info]\n[Fonts]\nfontname: custom.ttf\n";
         assert!(is_complex_ass(with_fonts));
+    }
+
+    #[test]
+    fn ass_styles_drawn_by_both_clients_skip_burn_in() {
+        let script = |section: &str, style: &str, events: &str| {
+            format!(
+                "[{section}]\n\
+                 Format: Name, PrimaryColour, Bold, Italic, Underline, StrikeOut, ScaleX, BorderStyle, Alignment\n\
+                 Style: Main,{style}\n\
+                 Style: Unused,&H00FFFFFF,0,0,0,0,150,3,5\n\
+                 [Events]\n\
+                 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                 Comment: 0,0:00:00.00,0:00:09.00,Main,,0,0,0,,{{\\k20}}template\n\
+                 {events}"
+            )
+        };
+        let line = |start: u8, end: u8, style: &str, text: &str| {
+            format!("Dialogue: 0,0:00:0{start}.00,0:00:0{end}.00,{style},,0,0,0,,{text}\n")
+        };
+        let hello = line(1, 3, "Main", "Hola");
+        let v4_plus = |style: &str| is_complex_ass(&script("V4+ Styles", style, &hello));
+
+        for style in [
+            "&H00FFFFFF,0,0,0,0,100,1,2",
+            "&H0000FFFF,-1,1,-1,0,100,1,8",
+            "65535,0,0,0,0,100,1,5",
+        ] {
+            assert!(!v4_plus(style), "expected sidecar for {style}");
+        }
+        for style in [
+            "&H8000FFFF,0,0,0,0,100,1,2",
+            "&H00000000,0,0,0,0,100,1,2",
+            "&H00FFFFFF,0,0,0,-1,100,1,2",
+            "&H00FFFFFF,0,0,0,0,120,1,2",
+            "&H00FFFFFF,0,0,0,0,100,3,2",
+            "&H00FFFFFF,0,0,0,0,100,1,10",
+            "&H00FFFFFF,0,0,0,0,100,1",
+        ] {
+            assert!(v4_plus(style), "expected libass for {style}");
+        }
+        assert!(is_complex_ass(&script(
+            "V4 Styles",
+            "&H0000FFFF,0,0,0,0,100,1,2",
+            &hello
+        )));
+
+        let events = |events: String| {
+            is_complex_ass(&script("V4+ Styles", "&H00FFFFFF,0,0,0,0,100,1,2", &events))
+        };
+        assert!(!events(line(1, 3, "Main", r"{\an8}Arriba") + &line(2, 4, "Main", "Abajo")));
+        assert!(!events(line(3, 5, "Main", "Segunda") + &line(1, 3, "Main", "Primera")));
+        assert!(events(line(1, 3, "Main", "Una") + &line(2, 4, "Main", "Otra")));
+        assert!(events(line(1, 3, "Main", r"{\an8}Una{\an2} dos")));
+        assert!(events(line(1, 3, "Unused", "Estilo complejo usado")));
+        assert!(events(line(1, 3, "Missing", "Hola")));
+    }
+
+    #[test]
+    fn segment_content_rebases_sidecars_and_drops_past_cues() {
+        let ass = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Main,,0,0,0,,Pasada\nDialogue: 0,0:59:59.50,1:00:01.25,Main,,0,0,0,,Hola, tío\n";
+        assert_eq!(segment_content(SubtitleFormat::Ass, ass, 0), ass);
+        assert_eq!(
+            segment_content(SubtitleFormat::Ass, ass, 3_600_000),
+            "[Events]\nDialogue: 0,0:00:00.00,0:00:01.25,Main,,0,0,0,,Hola, tío\n"
+        );
+        let srt = "1\n00:00:05,000 --> 00:00:07,000\nHola\n";
+        assert!(segment_content(SubtitleFormat::Srt, srt, 4_000)
+            .contains("00:00:01,000 --> 00:00:03,000"));
     }
 
     #[test]
