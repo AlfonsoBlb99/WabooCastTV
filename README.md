@@ -31,7 +31,9 @@ WabooCast reproduce en Android TV los vídeos y la música que guardas en tu ord
 
 <img align="right" src="android/app/src/main/res/drawable-nodpi/waboo_waiting.png" width="120" alt="Mascota de la pantalla de espera de WabooCast TV">
 
-Si ya tienes el ejecutable y la app instalada, conecta el PC y la tele a la misma red. Si partes del código fuente, empieza por la [instalación](#instalacion).
+[Descargar el instalador para Windows x64](https://github.com/AlfonsoBlb99/WabooCastTV/releases/download/v0.3.0/WabooCast-0.3.0-Windows-x64-Setup.exe) · [Descargar el ZIP con el APK de Android y el servidor portátil](https://github.com/AlfonsoBlb99/WabooCastTV/releases/download/v0.3.0/WabooCast-0.3.0-Windows-x64-Android.zip)
+
+El instalador añade el servidor al menú Inicio de tu cuenta de Windows. Para analizar y convertir vídeos, instala `ffmpeg` y `ffprobe` por separado y añádelos al `PATH`. Para usar la tele, instala el APK del ZIP y conecta ambos equipos a la misma red. No necesitas ejecutar también el servidor portátil.
 
 1. **En el PC**, abre `waboocast.exe`. En Windows se abre el [mando web local](http://127.0.0.1:8080/) y la consola muestra un PIN de 4 a 6 dígitos. Deja la consola abierta.
 2. **En Android TV**, abre **WabooCast TV** y pulsa **Buscar servidor automáticamente**. Introduce el PIN y selecciona **Conectar**. La TV guarda una clave privada en Android Keystore y vuelve a conectarse a la misma dirección sin repetir el PIN. Para olvidar todas las TV, detén el servidor y elimina la carpeta `%LOCALAPPDATA%\WabooCast\trusted-tv` en Windows o `~/.config/waboocast/trusted-tv` en Linux.
@@ -275,7 +277,9 @@ WabooCast streams the videos and music stored on your computer to Android TV. Yo
 
 ### Your first movie
 
-If you already have the executable and the TV app installed, connect your PC and TV to the same network. If you are building from source, start with [Installation](#installation).
+[Download the Windows x64 installer](https://github.com/AlfonsoBlb99/WabooCastTV/releases/download/v0.3.0/WabooCast-0.3.0-Windows-x64-Setup.exe) · [Download the ZIP with the Android APK and portable server](https://github.com/AlfonsoBlb99/WabooCastTV/releases/download/v0.3.0/WabooCast-0.3.0-Windows-x64-Android.zip)
+
+The installer adds the server to your Windows account’s Start menu. For media analysis and conversion, install `ffmpeg` and `ffprobe` separately and add them to `PATH`. To use a TV, install the APK from the ZIP and connect both devices to the same network. You do not need to run the portable server as well.
 
 1. **On your PC**, run `waboocast.exe`. On Windows it opens the [local web remote](http://127.0.0.1:8080/) and prints a 4–6 digit PIN in the console. Keep the console open.
 2. **On Android TV**, open **WabooCast TV** and press **Buscar servidor automáticamente** (auto-discover server). Enter the PIN and select **Conectar**. The TV stores a private key in Android Keystore and reconnects to the same address without the PIN. To forget all TVs, stop the server and remove `%LOCALAPPDATA%\WabooCast\trusted-tv` on Windows or `~/.config/waboocast/trusted-tv` on Linux.

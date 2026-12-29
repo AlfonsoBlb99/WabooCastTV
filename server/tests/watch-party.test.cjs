@@ -10,7 +10,7 @@ const functions = app.slice(app.indexOf("const wp = {"), app.indexOf("function s
 function player(document = {}) {
   const item = { id: "episode", stream_mode: "direct" };
   const playback = { playing: true, speed: 1.5, player_connected: true, position_ms: 5000 };
-  const state = { token: "test", playback, wsConnected: true, subtitleState: {}, reportPerfMs: 1000, lastSyncPerfMs: 2900 };
+  const state = { token: "test", playback, wsConnected: true, subtitleState: {}, externalSubtitles: [], reportPerfMs: 1000, lastSyncPerfMs: 2900 };
   const video = {
     paused: false, readyState: 3, currentTime: 8, playbackRate: 1.5,
     pause() { this.paused = true; },
@@ -86,6 +86,32 @@ test("local episode change clears old seek and starts at zero", async () => {
   await Promise.resolve();
   assert.equal(p.video.onloadedmetadata, null);
   assert.equal(p.state.localPositionMs, 0);
+});
+
+test("switching files clears active SRT cues before replacing the video", async () => {
+  const p = player();
+  const track = {
+    mode: "showing", activeCues: ["old SRT"], removeEventListener() {},
+    removeCue(cue) { this.activeCues.splice(this.activeCues.indexOf(cue), 1); }
+  };
+  const tracks = [{ track, remove() { tracks.pop(); } }];
+  p.video.querySelectorAll = () => tracks;
+  p.item.id = "next";
+  const pending = p.wpLoadStream(p.item, 0);
+  assert.equal(track.mode, "disabled");
+  assert.deepEqual(track.activeCues, []);
+  assert.equal(tracks.length, 0);
+  await pending;
+});
+
+test("an external SRT from the last episode cannot accompany the new ASS", () => {
+  const p = player();
+  p.state.externalSubtitles = [{ id: "srt", media_id: "previous" }, { id: "ass", media_id: "episode" }];
+  p.state.subtitleState = { enabled: true, burn_in: true, source: { kind: "external", id: "srt" } };
+  assert.equal(p.wpSubtitleFor(p.item), null);
+  assert.equal(p.wpBuildStreamSpec(p.item, 0, false).serverSeek, false);
+  p.state.subtitleState.source.id = "ass";
+  assert.equal(p.wpSubtitleFor(p.item).id, "ass");
 });
 
 test("a slow initial load is not restarted by drift correction", () => {
