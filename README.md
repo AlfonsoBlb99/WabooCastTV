@@ -34,7 +34,7 @@ WabooCast reproduce en Android TV los vídeos y la música que guardas en tu ord
 Si ya tienes el ejecutable y la app instalada, conecta el PC y la tele a la misma red. Si partes del código fuente, empieza por la [instalación](#instalacion).
 
 1. **En el PC**, abre `waboocast.exe`. En Windows se abre el [mando web local](http://127.0.0.1:8080/) y la consola muestra un PIN de 4 a 6 dígitos. Deja la consola abierta.
-2. **En Android TV**, abre **WabooCast TV** y pulsa **Buscar servidor automáticamente**. Introduce el PIN y selecciona **Conectar**.
+2. **En Android TV**, abre **WabooCast TV** y pulsa **Buscar servidor automáticamente**. Introduce el PIN y selecciona **Conectar**. La TV guarda una clave privada en Android Keystore y vuelve a conectarse a la misma dirección sin repetir el PIN. Para olvidar todas las TV, detén el servidor y elimina la carpeta `%LOCALAPPDATA%\WabooCast\trusted-tv` en Windows o `~/.config/waboocast/trusted-tv` en Linux.
 3. **En el mando web**, pulsa **Elegir archivos en el PC**. Selecciona uno o varios vídeos en el explorador de Windows. Elige un título en **Cola** y pulsa **Reproducir**.
 4. **En el móvil**, escanea el código de **Móvil (QR)** del panel del PC. Desde ahí puedes pausar o cambiar de episodio sin instalar otra app.
 
@@ -73,7 +73,7 @@ En una copia recién clonada verás `sha256` y `develop...origin/develop`. Si tu
 | --- | --- | --- |
 | Servidor y mando web | Rust con Cargo, herramientas de compilación de C++ y Windows SDK | Un ejecutable con la interfaz web integrada |
 | Análisis y conversión de medios | `ffprobe` y `ffmpeg` en el `PATH` | Detección de pistas, miniaturas y transcodificación |
-| Cliente de TV | JDK 17 y Android SDK 34 | APK de depuración para Android 6.0 o posterior |
+| Cliente de TV | JDK 17 y Android SDK 35 | APK de depuración para Android 7.0 o posterior |
 | Pruebas web | Node.js con `node --test` | Pruebas de sincronización de Watch Party |
 
 ### 1. Compila el servidor
@@ -112,6 +112,8 @@ Para probar el panel solo en el PC y utilizar otro puerto, ejecuta el siguiente 
 </details>
 
 ### 2. Instala el cliente de Android TV
+
+El mismo APK funciona en dispositivos Android compatibles de otras marcas. No requiere pantalla táctil ni Android TV. La interfaz está diseñada para usar un mando en horizontal. La reproducción directa depende de los decodificadores de cada dispositivo.
 
 Indica la ubicación del SDK mediante `ANDROID_HOME` o la propiedad `sdk.dir` de `android/local.properties`. Abre otra terminal en la raíz y usa el Gradle Wrapper incluido.
 
@@ -276,7 +278,7 @@ WabooCast streams the videos and music stored on your computer to Android TV. Yo
 If you already have the executable and the TV app installed, connect your PC and TV to the same network. If you are building from source, start with [Installation](#installation).
 
 1. **On your PC**, run `waboocast.exe`. On Windows it opens the [local web remote](http://127.0.0.1:8080/) and prints a 4–6 digit PIN in the console. Keep the console open.
-2. **On Android TV**, open **WabooCast TV** and press **Buscar servidor automáticamente** (auto-discover server). Enter the PIN and select **Conectar**.
+2. **On Android TV**, open **WabooCast TV** and press **Buscar servidor automáticamente** (auto-discover server). Enter the PIN and select **Conectar**. The TV stores a private key in Android Keystore and reconnects to the same address without the PIN. To forget all TVs, stop the server and remove `%LOCALAPPDATA%\WabooCast\trusted-tv` on Windows or `~/.config/waboocast/trusted-tv` on Linux.
 3. **In the web remote**, click **Elegir archivos en el PC** (choose files on PC). Pick one or more videos, select a title in the **Queue**, and press **Play**.
 4. **On your phone**, scan the **Mobile (QR)** code from the PC panel to pause or switch episodes without installing another app.
 
@@ -301,7 +303,7 @@ cd WabooCastTV
 | --- | --- | --- |
 | Server and web remote | Rust with Cargo, C++ build tools, and Windows SDK | Single executable with embedded web UI |
 | Media probing and transcoding | `ffprobe` and `ffmpeg` on `PATH` | Track detection, thumbnails, and transcoding |
-| Android TV client | JDK 17 and Android SDK 34 | Debug APK for Android 6.0+ |
+| Android TV client | JDK 17 and Android SDK 35 | Debug APK for Android 7.0+ |
 | Web tests | Node.js with `node --test` | Watch Party sync tests |
 
 #### 1. Build the server
@@ -323,6 +325,8 @@ Open [the local panel](http://127.0.0.1:8080/) if the browser does not launch au
 | `--help` | Show CLI help. |
 
 #### 2. Build and install the Android TV client
+
+The same APK supports compatible Android devices from other manufacturers. Neither a touchscreen nor Android TV is required. The interface is designed for landscape use with a remote. Direct playback depends on the device's decoders.
 
 Point Gradle to your SDK via `ANDROID_HOME` or `sdk.dir` in `android/local.properties`, then run:
 

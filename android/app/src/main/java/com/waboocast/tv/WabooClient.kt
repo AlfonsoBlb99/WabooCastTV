@@ -4,6 +4,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -13,6 +14,9 @@ import okhttp3.WebSocketListener
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 class WabooClient {
@@ -78,6 +82,7 @@ class WabooClient {
 
     private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -85,10 +90,15 @@ class WabooClient {
         .pingInterval(3, TimeUnit.SECONDS)
         .build()
 
-    fun authenticatedClient(token: String): OkHttpClient {
+    fun authenticatedClient(baseUrl: String, token: String): OkHttpClient {
+        val origin = baseUrl.toHttpUrl()
         return baseHttpClient.newBuilder()
             .readTimeout(10, TimeUnit.SECONDS)
             .addInterceptor { chain ->
+                val target = chain.request().url
+                if (target.host != origin.host || target.port != origin.port || target.scheme != origin.scheme) {
+                    throw java.io.IOException("Unexpected media origin")
+                }
                 val authed = chain.request().newBuilder()
                     .header("Authorization", "Bearer $token")
                     .apply { VideoCapabilities.declared?.let { header(VideoCapabilities.HEADER, it) } }
@@ -98,45 +108,54 @@ class WabooClient {
             .build()
     }
 
-    fun pair(baseUrl: String, pin: String, onResult: (Result<String>) -> Unit): Call {
-        val payload = JSONObject().put("pin", pin).toString()
-        val request = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}/api/pair")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+    data class Pairing(val token: String, val remembered: Boolean)
 
-        val call = baseHttpClient.newCall(request)
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (call.isCanceled()) return
-                onResult(Result.failure(IOException("No se pudo conectar con el servidor")))
-            }
+    private val pairingHttp = baseHttpClient.newBuilder().followRedirects(false).build()
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { res ->
-                    when (res.code) {
-                        200 -> {
-                            val body = res.body?.string().orEmpty()
-                            val token = try {
-                                JSONObject(body).optString("token", "")
-                            } catch (_: JSONException) {
-                                ""
-                            }
-                            if (token.isBlank()) {
-                                onResult(Result.failure(IOException("Respuesta de emparejamiento inválida")))
-                            } else {
-                                onResult(Result.success(token))
-                            }
-                        }
-                        401 -> onResult(Result.failure(IllegalArgumentException("PIN incorrecto")))
-                        429 -> onResult(Result.failure(IllegalStateException("Demasiados intentos, espera 30s")))
-                        else -> onResult(Result.failure(IOException("Error del servidor (HTTP ${res.code})")))
+    fun pair(baseUrl: String, pin: String?, onResult: (Result<Pairing>) -> Unit): Future<*> =
+        pairingHttp.dispatcher.executorService.submit {
+            fun post(path: String, payload: JSONObject): String {
+                val request = Request.Builder().url("${baseUrl.trimEnd('/')}/api/$path")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+                return pairingHttp.newCall(request).execute().use { response ->
+                    when (response.code) {
+                        200 -> response.body?.string().orEmpty()
+                        401 -> error(if (pin == null) "Introduce el PIN para volver a vincular" else "PIN incorrecto")
+                        429 -> error("Demasiados intentos, espera 30s")
+                        else -> error("Error del servidor (HTTP ${response.code})")
                     }
                 }
             }
-        })
-        return call
-    }
+
+            val result = runCatching {
+                val key = try {
+                    TvIdentity.load(create = pin != null)
+                } catch (e: GeneralSecurityException) {
+                    android.util.Log.w("WabooCast", "No se pudo acceder a la clave de la TV", e)
+                    null
+                } catch (e: ProviderException) {
+                    android.util.Log.w("WabooCast", "Android KeyStore no disponible", e)
+                    null
+                } catch (e: IOException) {
+                    android.util.Log.w("WabooCast", "No se pudo cargar Android KeyStore", e)
+                    null
+                }
+                val body = if (pin != null) {
+                    val payload = JSONObject().put("pin", pin)
+                    if (key != null) payload.put("tv_key", TvIdentity.publicKey(key))
+                    post("pair", payload)
+                } else {
+                    checkNotNull(key) { "Introduce el PIN para volver a vincular" }
+                    val challenge = post("tv/challenge", JSONObject())
+                    post("tv/resume", TvIdentity.proof(key, challenge))
+                }
+                val json = JSONObject(body)
+                val token = json.optString("token", "")
+                check(token.isNotBlank()) { "Respuesta de emparejamiento inválida" }
+                Pairing(token, json.optBoolean("remembered"))
+            }
+            onResult(result)
+        }
 
     fun selectSubtitle(baseUrl: String, selection: SubtitleSelection, authClient: OkHttpClient, onFailure: () -> Unit): Call {
         val body = JSONObject(ServerProtocol.buildSubtitleSetJson(selection)).put("auto", true)
@@ -215,7 +234,7 @@ class WabooClient {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (holder?.closedByClient == true) return
-                listener.onDisconnected(reason.ifBlank { "Conexión cerrada" }, false)
+                listener.onDisconnected(reason.ifBlank { "Conexión cerrada" }, code == 4001)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {

@@ -41,10 +41,16 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.PlayerView
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.kt.withAssMkvSupport
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
+import io.github.peerless2012.ass.media.type.AssRenderType
 import okhttp3.Call
 import okhttp3.OkHttpClient
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : Activity() {
     private lateinit var pairingContainer: View
     private lateinit var playerContainer: View
@@ -64,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var btnForward: Button
     private lateinit var btnNext: Button
     private lateinit var btnSkipIntro: Button
+    private lateinit var skipSticker: SkipSticker
     private lateinit var btnAudio: Button
     private lateinit var btnSubtitles: Button
     private lateinit var waitingOverlay: View
@@ -77,7 +84,7 @@ class MainActivity : Activity() {
     private val lanDiscovery = LanDiscovery()
     private val progressHandler = Handler(Looper.getMainLooper())
     private var activeDiscovery: LanDiscovery.ActiveSearch? = null
-    private var activePairCall: Call? = null
+    private var activePairCall: java.util.concurrent.Future<*>? = null
     private var activeSubtitlesCall: Call? = null
     private var activePickerDialog: AlertDialog? = null
     private var swallowNextWakeUpKey: Int? = null
@@ -108,6 +115,9 @@ class MainActivity : Activity() {
     private var segmentStartMs = 0L
     private var sourceDurationMs = 0L
     private var activeSidecarSubUrl: String? = null
+    private var constrainedPlayback = false
+    private var assOverlay: AssOverlay? = null
+    private var serverAss = false
     private var currentSubtitleSelection: SubtitleSelection = SubtitleSelection()
     private var inPlayerMode: Boolean = false
     private var wsConnected: Boolean = false
@@ -228,6 +238,7 @@ class MainActivity : Activity() {
                             progressHandler.removeCallbacks(streamRetryRunnable)
                             progressHandler.postDelayed(streamRetryRunnable, delayMs)
                         } else {
+                            assOverlay?.clear()
                             clearPlaybackCheckpoint()
                             val sent = activeWebSocket?.sendEnded(finishedId) == true
                             if (sent) {
@@ -235,6 +246,7 @@ class MainActivity : Activity() {
                                 activeMediaId = null
                                 activeMediaName = null
                                 segmentStartMs = 0L
+                                cancelSeeks()
                                 activeStreamUrl = null
                                 activeSidecarSubUrl = null
                             } else {
@@ -313,6 +325,7 @@ class MainActivity : Activity() {
         btnPlayPause = findViewById(R.id.btnPlayPause)
         btnForward = findViewById(R.id.btnForward)
         btnNext = findViewById(R.id.btnNext)
+        skipSticker = findViewById(R.id.skipSticker)
         btnSkipIntro = findViewById(R.id.btnSkipIntro)
         btnAudio = findViewById(R.id.btnAudio)
         btnSubtitles = findViewById(R.id.btnSubtitles)
@@ -345,7 +358,20 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        resumeSavedServer()
+    }
+
+    private fun resumeSavedServer() {
+        val saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TRUSTED_URL, null)
+        if (!inPlayerMode && saved != null && saved == serverInput.text.toString() && pinInput.text.isNullOrBlank()) {
+            startPairing()
+        }
+    }
+
     override fun onStop() {
+        cancelSeeks()
         super.onStop()
         teardownSession()
         if (!inPlayerMode) {
@@ -516,27 +542,39 @@ class MainActivity : Activity() {
             return
         }
 
-        if (pin.length !in 4..6 || !pin.all { it.isDigit() }) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val resume = pin.isEmpty() && prefs.getString(KEY_TRUSTED_URL, null) == normalizedUrl
+        if (!resume && (pin.length !in 4..6 || !pin.all { it.isDigit() })) {
             statusText.text = "El PIN debe tener entre 4 y 6 dígitos"
             return
         }
 
         setPairingBusy(true, getString(R.string.connecting_status))
-        activePairCall?.cancel()
-        activePairCall = client.pair(normalizedUrl, pin) { result ->
+        activePairCall?.cancel(true)
+        activePairCall = client.pair(normalizedUrl, pin.takeUnless { resume }) { result ->
             runOnUiThread {
                 if (generation != pairingGeneration || isFinishing || isDestroyed) return@runOnUiThread
                 activePairCall = null
                 result.fold(
-                    onSuccess = { token ->
-                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    onSuccess = { session ->
+                        prefs.edit()
+                            .putString(KEY_TRUSTED_URL, normalizedUrl.takeIf { session.remembered })
                             .putString(KEY_SERVER_URL, normalizedUrl).apply()
+                        if (!session.remembered) {
+                            android.widget.Toast.makeText(this, "Conectado solo para esta sesión", android.widget.Toast.LENGTH_LONG).show()
+                        }
                         setPairingBusy(false, "")
                         pinInput.text?.clear()
-                        enterPlayerSession(normalizedUrl, token)
+                        enterPlayerSession(normalizedUrl, session.token)
                     },
                     onFailure = { err ->
-                        setPairingBusy(false, err.message ?: "Error al emparejar")
+                        if (resume && err is java.io.IOException) {
+                            setPairingBusy(false, "Esperando al servidor…")
+                            scheduleResume(5000)
+                        } else {
+                            setPairingBusy(false, if (resume) "Introduce el PIN para volver a vincular" else err.message ?: "Error al emparejar")
+                            pinInput.requestFocus()
+                        }
                     },
                 )
             }
@@ -553,7 +591,7 @@ class MainActivity : Activity() {
         waitingServerUrl.text = baseUrl
         showWaitingScreen(getString(R.string.waiting_connecting_label))
 
-        val authClient = client.authenticatedClient(token)
+        val authClient = client.authenticatedClient(baseUrl, token)
         activeBaseUrl = baseUrl
         activeToken = token
         activeAuthClient = authClient
@@ -571,13 +609,30 @@ class MainActivity : Activity() {
                 return super.getRetryDelayMsFor(loadErrorInfo)
             }
         }
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-            .setLoadErrorHandlingPolicy(loadErrorPolicy)
         val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
         val memory = ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
         val isLowRam = ServerProtocol.constrainedMemory(
             manager.isLowRamDevice, memory.totalMem, Runtime.getRuntime().maxMemory()
         )
+        constrainedPlayback = isLowRam
+        serverAss = false
+        if (isLowRam) {
+            val container = playerView.overlayFrameLayout
+            if (container == null) serverAss = true
+            else assOverlay = AssOverlay(this).also { container.addView(it) }
+        }
+        // The ASS Matroska extractor allocates native tracks even before selection.
+        // On small TVs skip the extractor itself, including when subtitles are off.
+        val assHandler = if (isLowRam) null else AssHandler(AssRenderType.OPEN_GL)
+        val mediaSourceFactory = if (assHandler == null) {
+            DefaultMediaSourceFactory(dataSourceFactory)
+        } else {
+            val parser = AssSubtitleParserFactory(assHandler)
+            DefaultMediaSourceFactory(
+                dataSourceFactory,
+                DefaultExtractorsFactory().withAssMkvSupport(parser, assHandler),
+            ).setSubtitleParserFactory(parser)
+        }.setLoadErrorHandlingPolicy(loadErrorPolicy)
         val isRemote = ServerProtocol.isTailscaleUrl(baseUrl)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -586,9 +641,9 @@ class MainActivity : Activity() {
                 if (isRemote) 2_000 else 1_000,   // bufferForPlaybackMs (LAN fast, WAN smooth)
                 if (isRemote) 3_000 else 2_000,   // bufferForPlaybackAfterRebufferMs
             )
-            .setTargetBufferBytes((if (isLowRam) 24 else 32) * 1024 * 1024)
-            // Prioritize time over size so high-bitrate streams never stall in a <500ms rebuffer loop.
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setTargetBufferBytes((if (isLowRam) 12 else 32) * 1024 * 1024)
+            // On small TVs let the byte target take precedence over buffering more seconds.
+            .setPrioritizeTimeOverSizeThresholds(!isLowRam)
             .build()
         val renderersFactory = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
@@ -597,6 +652,7 @@ class MainActivity : Activity() {
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
+        assHandler?.init(exoPlayer)
         exoPlayer.addListener(playerListener)
         exoPlayer.addAnalyticsListener(analyticsListener)
         player = exoPlayer
@@ -635,6 +691,7 @@ class MainActivity : Activity() {
                                     activeMediaId = null
                                     activeMediaName = null
                                     segmentStartMs = 0L
+                                    cancelSeeks()
                                     activeStreamUrl = null
                                     activeSidecarSubUrl = null
                                 }
@@ -665,7 +722,9 @@ class MainActivity : Activity() {
                         if (authFailure) {
                             teardownSession()
                             pinInput.text.clear()
-                            showPairingScreen("Sesión expirada. Introduce el nuevo PIN del PC.")
+                            val saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_TRUSTED_URL, null)
+                            showPairingScreen(if (saved == serverInput.text.toString()) "Esperando al servidor…" else "Introduce el nuevo PIN del PC.")
+                            scheduleResume(1000)
                             return@runOnUiThread
                         }
                         if (activeMediaId == null) {
@@ -772,6 +831,7 @@ class MainActivity : Activity() {
                 activeSubtitleTracks = event.subtitleTracks
                 activeChapters = event.chapters
                 if (nextId != activeMediaId) {
+                    skipSticker.reset()
                     dismissedIntroStartMs = null
                 }
                 if (nextId == null || nextUrl == null) {
@@ -786,12 +846,14 @@ class MainActivity : Activity() {
                     pendingEndedMediaId = null
                     btnSkipIntro.visibility = View.GONE
                     segmentStartMs = 0L
+                    cancelSeeks()
                     activeStreamUrl = null
                     activeSidecarSubUrl = null
                     pendingResumePositionMs = C.TIME_UNSET
                     timingTracker.cancel()
                     clearPlaybackCheckpoint()
                     player?.stop()
+                    assOverlay?.clear()
                     player?.clearMediaItems()
                     showWaitingScreen(getString(R.string.waiting_connected_label))
                     syncProgressTicker()
@@ -853,7 +915,9 @@ class MainActivity : Activity() {
                 reportPlaybackState()
             }
             is ServerEvent.SeekRelative -> {
-                player?.let { seekAbsolute(it, absolutePosition(it), event.deltaMs) }
+                val secs = event.deltaMs / 1000
+                val label = if (secs >= 0) "+${secs}s" else "${secs}s"
+                seekByDelta(event.deltaMs, label)
                 reportPlaybackState()
             }
             is ServerEvent.SetSpeed -> {
@@ -1021,7 +1085,7 @@ class MainActivity : Activity() {
     private fun updatePlayerControlsUi() {
         val p = player
         controlsTitle.text = activeMediaName ?: ""
-        val pos = p?.let { absolutePosition(it) } ?: 0L
+        val pos = seeks.target ?: p?.let { absolutePosition(it) } ?: 0L
         val dur = p?.let { fullDuration(it) } ?: 0L
         controlsTime.text = "${ServerProtocol.formatTimeMs(pos)} / ${ServerProtocol.formatTimeMs(dur)}"
         controlsProgress.progress = if (dur > 0L) {
@@ -1112,13 +1176,17 @@ class MainActivity : Activity() {
         val p = player ?: return
         val pos = absolutePosition(p)
         val cur = findCurrentChapter(pos) ?: return
+        if (!cur.isSkippableIntro()) return
         val targetMs = findIntroSkipTargetMs(pos, cur) ?: return
         progressHandler.removeCallbacks(hideSkipIntroRunnable)
         activeIntroStartMs = null
         dismissedIntroStartMs = null
         btnSkipIntro.visibility = View.GONE
         seekAbsolute(p, targetMs)
-        showPlayerBanner("Intro saltada", transient = true)
+        val params = skipSticker.layoutParams as FrameLayout.LayoutParams
+        params.bottomMargin = (btnSkipIntro.layoutParams as FrameLayout.LayoutParams).bottomMargin
+        skipSticker.layoutParams = params
+        skipSticker.pop()
         updatePlayerControlsUi()
         reportPlaybackState(force = true)
     }
@@ -1209,6 +1277,7 @@ class MainActivity : Activity() {
                         enabled = true,
                         source = SubtitleSource.Embedded(mediaId, track.index),
                         burnIn = false,
+                        ass = track.isAss(),
                     ),
                 )
             }
@@ -1218,12 +1287,14 @@ class MainActivity : Activity() {
             val langTag = ext.language?.takeIf { it.isNotBlank() }?.let { " · ${it.uppercase()}" }.orEmpty()
             val count = if (ext.entries > 0) " · " + ext.entries + " entradas" else ""
             val kind = if (ext.sparse) " · Puntual / forzada" else ""
+            val isAss = ext.format.equals("ass", ignoreCase = true) || ext.format.equals("ssa", ignoreCase = true)
             labels.add("${ext.label}$langTag (${ext.format.uppercase()})$count$kind")
             selections.add(
                 SubtitleSelection(
                     enabled = true,
                     source = SubtitleSource.External(ext.id),
-                    burnIn = ext.complexAss,
+                    burnIn = false,
+                    ass = isAss,
                 ),
             )
         }
@@ -1278,6 +1349,29 @@ class MainActivity : Activity() {
         return p.duration.takeIf { it > 0 }?.plus(segmentStartMs) ?: 0L
     }
 
+    private fun configureAssOverlay(sidecar: String?, p: ExoPlayer): Boolean {
+        val overlay = assOverlay ?: return false
+        if (sidecar == null || !sidecar.endsWith("#ass")) {
+            overlay.clear()
+            return false
+        }
+        overlay.load(checkNotNull(activeAuthClient), sidecar, p, { absolutePosition(p) }, ::useServerAss)
+        return true
+    }
+
+    private fun useServerAss() {
+        if (serverAss || !currentSubtitleSelection.ass || !currentSubtitleSelection.enabled) return
+        serverAss = true
+        applySubtitleSelection(currentSubtitleSelection)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL &&
+            constrainedPlayback && activeSidecarSubUrl?.endsWith("#ass") == true
+        ) useServerAss()
+    }
+
     private fun loadAt(
         p: ExoPlayer,
         url: String,
@@ -1285,12 +1379,14 @@ class MainActivity : Activity() {
         position: Long,
         timingKind: TimingKind? = null,
     ) {
+        cancelSeeks()
         val target = position.coerceAtLeast(0L)
         val serverSeek = isServerSeekStream(url)
         segmentStartMs = if (serverSeek) target else 0L
+        val localAss = configureAssOverlay(sidecar, p)
         val item = buildMediaItem(
-            ServerProtocol.segmentUrl(url, target, serverSeek),
-            sidecar?.let { ServerProtocol.segmentUrl(it, target, serverSeek) },
+            session.streamUrl(url, target, serverSeek),
+            sidecar?.takeUnless { localAss }?.let { ServerProtocol.segmentUrl(it, target, serverSeek) },
         )
         if (timingKind != null) {
             timingTracker.start(
@@ -1306,6 +1402,7 @@ class MainActivity : Activity() {
     }
 
     private fun seekAbsolute(p: ExoPlayer, base: Long, delta: Long = 0L) {
+        cancelSeeks()
         val duration = fullDuration(p)
         val target = ServerProtocol.clampSeekPosition(base, delta, duration)
         if (pendingResumePositionMs != C.TIME_UNSET) {
@@ -1338,8 +1435,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private val session = PlaybackSession()
+    private val seeks = SeekQueue()
+    private val flushSeek = Runnable {
+        val target = seeks.take() ?: return@Runnable
+        player?.let { seekAbsolute(it, target) }
+        reportPlaybackState(force = true)
+    }
+
+    private fun cancelSeeks() {
+        progressHandler.removeCallbacks(flushSeek)
+        seeks.take()
+    }
+
     private fun seekByDelta(deltaMs: Long, label: String) {
         val p = player ?: return
+        if (isServerSeekStream(activeStreamUrl)) {
+            seeks.add(absolutePosition(p), deltaMs, fullDuration(p))
+            progressHandler.removeCallbacks(flushSeek)
+            progressHandler.postDelayed(flushSeek, 180L)
+            updatePlayerControlsUi()
+            showPlayerBanner(label, transient = true)
+            return
+        }
         seekAbsolute(p, absolutePosition(p), deltaMs)
         showPlayerBanner(label, transient = true)
         reportPlaybackState(force = true)
@@ -1404,7 +1522,8 @@ class MainActivity : Activity() {
         return if (url != null && selection.ass) "$url#ass" else url
     }
 
-    private fun applySubtitleSelection(selection: SubtitleSelection) {
+    private fun applySubtitleSelection(rawSelection: SubtitleSelection) {
+        val selection = ServerProtocol.forPlayback(rawSelection, serverAss)
         currentSubtitleSelection = selection
         val mediaId = activeMediaId ?: return
         val baseUrl = activeBaseUrl ?: return
@@ -1413,7 +1532,12 @@ class MainActivity : Activity() {
         val desiredStreamUrl = streamUrl(baseUrl, mediaId, selection)
         val desiredSidecarUrl = resolveSidecarSubtitleUrl(baseUrl, mediaId, selection)
 
-        if (desiredStreamUrl != activeStreamUrl || desiredSidecarUrl != activeSidecarSubUrl) {
+        if (desiredStreamUrl == activeStreamUrl && constrainedPlayback &&
+            ServerProtocol.overlayOnlyChange(activeSidecarSubUrl, desiredSidecarUrl)
+        ) {
+            activeSidecarSubUrl = desiredSidecarUrl
+            configureAssOverlay(desiredSidecarUrl, p)
+        } else if (desiredStreamUrl != activeStreamUrl || desiredSidecarUrl != activeSidecarSubUrl) {
             val pos = absolutePosition(p)
             val wasPlaying = p.playWhenReady
             playStream(
@@ -1436,7 +1560,7 @@ class MainActivity : Activity() {
         val p = player ?: return
         val params = p.trackSelectionParameters
             .buildUpon()
-            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled || (constrainedPlayback && currentSubtitleSelection.ass))
             .build()
         p.trackSelectionParameters = params
     }
@@ -1446,6 +1570,7 @@ class MainActivity : Activity() {
         if (!sidecarSubUrl.isNullOrBlank()) {
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(sidecarSubUrl))
                 .setMimeType(if (sidecarSubUrl.endsWith("#ass")) MimeTypes.TEXT_SSA else MimeTypes.APPLICATION_SUBRIP)
+                .setId("129")
                 .setLabel("WabooCast sidecar")
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
@@ -1475,6 +1600,13 @@ class MainActivity : Activity() {
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
         exoPlayer.prepare()
         exoPlayer.playWhenReady = playWhenReady
+    }
+
+    private fun scheduleResume(delayMs: Long) {
+        val generation = pairingGeneration
+        progressHandler.postDelayed({
+            if (generation == pairingGeneration) resumeSavedServer()
+        }, delayMs)
     }
 
     private fun showPairingScreen(message: String) {
@@ -1523,6 +1655,7 @@ class MainActivity : Activity() {
     }
 
     private fun teardownSession() {
+        skipSticker.reset()
         pairingGeneration++
         savePlaybackCheckpoint()
         socketGeneration++
@@ -1537,7 +1670,7 @@ class MainActivity : Activity() {
         unregisterNetworkCallback()
         activeDiscovery?.cancel()
         activeDiscovery = null
-        activePairCall?.cancel()
+        activePairCall?.cancel(true)
         activePairCall = null
         activeSubtitlesCall?.cancel()
         activeSubtitlesCall = null
@@ -1556,6 +1689,7 @@ class MainActivity : Activity() {
         activeMediaName = null
         activeAudioTracks = emptyList()
         activeSubtitleTracks = emptyList()
+        cancelSeeks()
         activeStreamUrl = null
         activeSidecarSubUrl = null
         currentSubtitleSelection = SubtitleSelection()
@@ -1563,6 +1697,11 @@ class MainActivity : Activity() {
         timingTracker.cancel()
         hidePlayerControls()
 
+        assOverlay?.let {
+            it.close()
+            playerView.overlayFrameLayout?.removeView(it)
+        }
+        assOverlay = null
         playerView.player = null
         player?.removeAnalyticsListener(analyticsListener)
         player?.removeListener(playerListener)
@@ -1609,6 +1748,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PREFS_NAME = "waboocast_prefs"
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_TRUSTED_URL = "trusted_server_url"
         private const val KEY_CHECKPOINT_SERVER = "checkpoint_server"
         private const val KEY_CHECKPOINT_MEDIA_ID = "checkpoint_media_id"
         private const val KEY_CHECKPOINT_POS_MS = "checkpoint_pos_ms"

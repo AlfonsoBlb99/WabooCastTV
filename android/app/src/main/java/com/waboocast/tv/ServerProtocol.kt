@@ -136,6 +136,15 @@ object ServerProtocol {
     fun constrainedMemory(lowRam: Boolean, totalBytes: Long, heapBytes: Long): Boolean =
         lowRam || totalBytes in 1..(1280L shl 20) || heapBytes in 1..(128L shl 20)
 
+    fun overlayOnlyChange(previous: String?, next: String?): Boolean =
+        previous != next && (previous == null || previous.endsWith("#ass")) &&
+            (next == null || next.endsWith("#ass"))
+
+    fun forPlayback(selection: SubtitleSelection, serverAss: Boolean): SubtitleSelection =
+        if (selection.enabled && selection.ass && selection.source != null)
+            selection.copy(burnIn = serverAss)
+        else selection
+
     fun prematureEnd(serverSeek: Boolean, durationMs: Long, positionMs: Long): Boolean =
         serverSeek && durationMs > 15_000L && positionMs < durationMs - 10_000L
 
@@ -181,6 +190,10 @@ object ServerProtocol {
             return Result.failure(IllegalArgumentException("Dirección de servidor sin host válido"))
         }
 
+        if (uri.rawUserInfo != null) return Result.failure(IllegalArgumentException("Usa una URL sin credenciales"))
+        if (scheme == "http" && !localHttpHost(host)) {
+            return Result.failure(IllegalArgumentException("Usa HTTPS fuera de la red local o Tailscale"))
+        }
         val port = uri.port
         if (port != -1 && (port < 1 || port > 65535)) {
             return Result.failure(IllegalArgumentException("Puerto fuera de rango"))
@@ -192,6 +205,23 @@ object ServerProtocol {
             else -> ""
         }
         return Result.success("$scheme://$host$portSuffix")
+    }
+
+    private fun localHttpHost(host: String): Boolean {
+        val name = host.lowercase().removeSurrounding("[", "]")
+        if (name == "localhost" || name == "::1" || name.endsWith(".local") || name.endsWith(".ts.net")) return true
+        if (':' in name) return name.substringBefore(':').matches(Regex("f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]"))
+        if ('.' !in name) return name.firstOrNull()?.isLetter() == true
+        val parts = name.split('.').map { it.toIntOrNull() ?: return false }
+        if (parts.size != 4 || parts.any { it !in 0..255 }) return false
+        return when (parts[0]) {
+            10, 127 -> true
+            100 -> parts[1] in 64..127
+            172 -> parts[1] in 16..31
+            192 -> parts[1] == 168
+            169 -> parts[1] == 254
+            else -> false
+        }
     }
 
     fun isTailscaleUrl(url: String): Boolean {
@@ -598,4 +628,27 @@ object ServerProtocol {
         }
         return ServerEvent.PlayUrl(resolved)
     }
+}
+
+internal class PlaybackSession(private val id: String = java.util.UUID.randomUUID().toString()) {
+    private var generation = 0L
+
+    fun streamUrl(url: String, position: Long, converted: Boolean): String {
+        if (!converted) return url
+        val segment = ServerProtocol.segmentUrl(url, position, true)
+        val base = segment.substringBefore('#')
+        val sep = if ('?' in base) '&' else '?'
+        return "$base${sep}session=$id&stream_gen=${++generation}${segment.substring(base.length)}"
+    }
+}
+
+internal class SeekQueue {
+    var target: Long? = null
+        private set
+
+    fun add(position: Long, delta: Long, duration: Long) {
+        target = ServerProtocol.clampSeekPosition(target ?: position, delta, duration)
+    }
+
+    fun take(): Long? = target.also { target = null }
 }

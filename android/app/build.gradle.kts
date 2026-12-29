@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.waboocast.tv"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.waboocast.tv"
@@ -41,11 +41,14 @@ android {
 }
 
 dependencies {
-    val media3Version = "1.4.1"
+    val media3Version = "1.6.0"
 
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("io.github.peerless2012:ass-kt:0.2.2")
+    implementation("io.github.peerless2012:ass-media:0.2.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     testImplementation("junit:junit:4.13.2")
