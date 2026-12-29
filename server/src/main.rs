@@ -44,7 +44,7 @@ pub const MAX_QUEUE_BODY_BYTES: usize = 64 * 1024;
 const WEB_INDEX_HTML: &str = include_str!("../web/index.html");
 const WEB_STYLES_CSS: &str = include_str!("../web/styles.css");
 const WEB_APP_JS: &str = include_str!("../web/app.js");
-const WEB_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws: wss:; media-src 'self' blob:; style-src 'self'; script-src 'self'";
+const WEB_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; connect-src 'self'; media-src 'self' blob:; style-src 'self'; script-src 'self'";
 
 #[derive(Parser, Debug, PartialEq, Eq)]
 #[command(name = "waboocast", version, about = "WabooCast LAN media server")]
@@ -168,8 +168,10 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/api/auth/ticket/{resource}", post(auth::issue_ticket))
         .route("/api/auth/verify", get(auth_verify))
         .route("/api/connect-info", get(get_connect_info))
+        .route("/api/shutdown", post(auth::shutdown_handler))
         .route("/api/logout", post(auth::logout_handler))
         .route("/api/files/pick", post(pick_local_files))
         .route(
@@ -232,6 +234,8 @@ fn build_router(state: AppState) -> Router {
             "/api/pair",
             post(auth::pair_handler).layer(DefaultBodyLimit::max(auth::MAX_PAIR_BODY_BYTES)),
         )
+        .route("/api/tv/challenge", post(auth::tv::challenge))
+        .route("/api/tv/resume", post(auth::tv::resume).layer(DefaultBodyLimit::max(2048)))
         .route("/api/pair/local", post(auth::pair_local_handler))
         .merge(protected)
         .with_state(state)
@@ -244,12 +248,22 @@ async fn serve_web_index() -> impl IntoResponse {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CONTENT_SECURITY_POLICY, WEB_CSP),
+            (header::REFERRER_POLICY, "no-referrer"),
         ],
         WEB_INDEX_HTML,
     )
 }
 
 async fn serve_brand(Path(name): Path<String>) -> Response {
+    let svg = match name.as_str() {
+        "symbol-inverted.svg" => Some(include_str!("../../assets/brand/symbol-inverted.svg")),
+        "symbol.svg" => Some(include_str!("../../assets/brand/symbol.svg")),
+        "horizontal.svg" => Some(include_str!("../../assets/brand/horizontal.svg")),
+        _ => None,
+    };
+    if let Some(svg) = svg {
+        return ([(header::CONTENT_TYPE, "image/svg+xml"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], svg).into_response();
+    }
     let png: &'static [u8] = match name.as_str() {
         "wordmark.png" => include_bytes!("../web/wordmark.png"),
         "mascot.png" => include_bytes!("../web/mascot.png"),
@@ -621,7 +635,7 @@ fn open_native_file_dialog() -> Result<Vec<PathBuf>, String> {
         "$dlg = New-Object System.Windows.Forms.OpenFileDialog; ",
         "$dlg.Title = 'Seleccionar archivos multimedia - WabooCast'; ",
         "$dlg.Multiselect = $true; ",
-        "$dlg.Filter = 'Multimedia (*.mp4;*.mkv;*.avi;*.mp3;*.mov;*.webm;*.flac;*.wav;*.m4v;*.m4a)|*.mp4;*.mkv;*.avi;*.mp3;*.mov;*.webm;*.flac;*.wav;*.m4v;*.m4a|Todos los archivos (*.*)|*.*'; ",
+        "$dlg.Filter = 'Multimedia (*.mp4;*.mkv;*.avi;*.mp3;*.mov;*.webm;*.flac;*.wav;*.m4v;*.m4a;*.ts;*.mts;*.m2ts;*.mpg;*.mpeg;*.vob;*.wmv;*.asf;*.flv;*.ogv;*.3gp;*.3g2;*.ogg)|*.mp4;*.mkv;*.avi;*.mp3;*.mov;*.webm;*.flac;*.wav;*.m4v;*.m4a;*.ts;*.mts;*.m2ts;*.mpg;*.mpeg;*.vob;*.wmv;*.asf;*.flv;*.ogv;*.3gp;*.3g2;*.ogg|Todos los archivos (*.*)|*.*'; ",
         "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ",
         "  foreach ($f in $dlg.FileNames) { [Console]::Out.WriteLine($f) } ",
         "}; ",
@@ -947,6 +961,7 @@ async fn serve_media(
                 burn_in.as_ref(),
                 temp_sub,
                 query.audio_track,
+                query.session.as_deref().zip(query.stream_gen),
             ).await {
                 Ok(resp) => resp,
                 Err(status) => error_response(status, "failed to transcode media"),
@@ -1149,10 +1164,6 @@ async fn run_discovery_responder(socket: UdpSocket, http_port: u16) {
     }
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -1242,15 +1253,29 @@ async fn main() -> ExitCode {
         }
     }
 
-    if let Err(err) = axum::serve(
+    let mut stop = state.auth.shutdown_listener();
+    let mut drain = stop.clone();
+    let server = axum::serve(
         listener,
         build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!("error: server failed: {err}");
-        return ExitCode::FAILURE;
+    ).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = stop.wait_for(|requested| *requested) => (),
+        }
+    });
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => {
+            if let Err(err) = result {
+                eprintln!("error: server failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        // A paused client can hold an HTTP range or FFmpeg stream indefinitely.
+        _ = async {
+            let _ = drain.wait_for(|requested| *requested).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } => (),
     }
 
     ExitCode::SUCCESS

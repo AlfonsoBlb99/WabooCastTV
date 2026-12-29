@@ -969,12 +969,7 @@ impl SubtitleState {
                     );
                 }
             } else if kind.is_file() {
-                let ext = path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v") {
+                if crate::media::content_type_for_path(&path).starts_with("video/") {
                     videos += 1;
                 }
                 candidates.push(path);
@@ -1213,7 +1208,7 @@ pub async fn extract_embedded_subtitle(
 
     let mut command = Command::new("ffmpeg");
     command.kill_on_drop(true)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
         .arg(path)
         .args([
             "-map",

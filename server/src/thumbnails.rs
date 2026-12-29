@@ -282,7 +282,7 @@ async fn run_ffmpeg_jpeg(
     if let Some(secs) = seek_secs.filter(|&s| s > 0) {
         cmd.args(["-noaccurate_seek", "-ss", &secs.to_string()]);
     }
-    cmd.arg("-i")
+    cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
         .arg(path)
         .args(output_args)
         .kill_on_drop(true)

@@ -331,11 +331,16 @@ async fn websocket_route_requires_valid_token_via_header_or_query() {
     let h = send_http_headers_only(addr, ws_base("/ws", Some(&token)).as_bytes()).await;
     assert!(h.starts_with("HTTP/1.1 101 Switching Protocols"), "{h}");
 
-    // Valid ?token= query param -> 101 Switching Protocols.
+    let bearer_url = format!("/ws?token={token}");
+    let h = send_http_headers_only(addr, ws_base(&bearer_url, None).as_bytes()).await;
+    assert!(h.starts_with("HTTP/1.1 401"));
+    let (_, token) = authed_http(addr, "POST", "/api/auth/ticket/ws", &token, None).await;
     let query_path = format!("/ws?token={token}");
     let h = send_http_headers_only(addr, ws_base(&query_path, None).as_bytes()).await;
     assert!(h.starts_with("HTTP/1.1 101 Switching Protocols"), "{h}");
 
+    let h = send_http_headers_only(addr, ws_base(&query_path, None).as_bytes()).await;
+    assert!(h.starts_with("HTTP/1.1 401"));
     server.abort();
 }
 
@@ -462,8 +467,9 @@ impl WsTestClient {
 
     async fn connect_with(addr: SocketAddr, token: &str, extra_headers: &str) -> Self {
         let mut stream = TcpStream::connect(addr).await.expect("connect ws");
+        let (token, query) = token.split_once('&').unwrap_or((token, ""));
         let req = format!(
-            "GET /ws?token={token} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /ws?{query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n{extra_headers}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.expect("write ws upgrade");
 
@@ -732,6 +738,20 @@ async fn queue_and_media_endpoints_block_path_traversal_and_serve_registered_uui
         "missing Content-Type in {h}"
     );
     assert_eq!(body, "FAKE-MP4-BYTES");
+
+    let (_, ticket) = authed_http(addr, "POST", &format!("/api/auth/ticket/{id}"), &token, None).await;
+    for (path, status) in [
+        (format!("/api/media/{id}?token={ticket}"), "200"),
+        (format!("/api/media/{id}?token={token}"), "401"),
+        (format!("/api/queue?token={ticket}"), "401"),
+        (format!("/api/media/{id}?token=invalid"), "401"),
+        (format!("/api/media/{id}/thumbnail?token={token}"), "401"),
+        (format!("/api/queue?token={token}"), "401"),
+    ] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (headers, _) = send_http(addr, request.as_bytes()).await;
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status}")), "{headers}");
+    }
 
     // Unknown UUID, traversal attempts, and raw paths all return 404.
     for bad_media_path in [
@@ -2388,4 +2408,17 @@ async fn udp_discovery_responder_replies_with_http_port_and_ignores_noise() {
     assert_eq!(&buf[..len], b"WABOOCAST_SERVER:8080");
 
     task.abort();
+}
+
+#[tokio::test]
+async fn closing_the_server_requires_authentication_and_confirmation() {
+    let (addr, server) = spawn_test_server("246810", vec![]).await;
+    let (_, body) = post_pair(addr, "246810").await;
+    let pair: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = pair["token"].as_str().unwrap();
+    let (h, _) = authed_http(addr, "POST", "/api/shutdown", "invalid", None).await;
+    assert!(h.starts_with("HTTP/1.1 401"));
+    let (h, _) = authed_http(addr, "POST", "/api/shutdown", token, None).await;
+    assert!(h.starts_with("HTTP/1.1 403"));
+    server.abort();
 }

@@ -242,11 +242,19 @@ async fn handle_socket(
         return;
     }
 
+    let mut shutdown = state.auth.shutdown_listener();
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(2));
     heartbeat.tick().await;
     let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _ = async { let _ = shutdown.wait_for(|requested| *requested).await; } => {
+                let _ = socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 4001,
+                    reason: "Server stopped".into(),
+                }))).await;
+                break;
+            }
             _ = heartbeat.tick(), if session_guard.is_player => {
                 if last_seen.elapsed().as_secs() >= 5 ||
                     !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {

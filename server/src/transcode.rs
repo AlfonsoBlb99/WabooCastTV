@@ -11,7 +11,7 @@ use axum::response::Response;
 use futures_core::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::process::{ChildStdout, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Semaphore};
 
 use crate::media::{is_compatible_video_profile, MediaInfo};
 use crate::subtitles::{escape_ffmpeg_filter_path, SubtitleFormat, TempSubtitleGuard};
@@ -173,6 +173,8 @@ pub enum StreamModeParam {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamQuery {
+    pub session: Option<String>,
+    pub stream_gen: Option<u64>,
     pub mode: StreamModeParam,
     pub max_height: Option<u32>,
     pub start_ms: Option<u64>,
@@ -209,6 +211,8 @@ pub fn parse_stream_query(query: Option<&str>) -> Result<StreamQuery, &'static s
     for pair in raw.split('&').filter(|s| !s.is_empty()) {
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
+            "session" if (1..=64).contains(&val.len()) => parsed.session = Some(val.into()),
+            "stream_gen" => parsed.stream_gen = val.parse().ok(),
             "mode" => {
                 parsed.mode = match val {
                     "auto" | "" => StreamModeParam::Auto,
@@ -341,8 +345,8 @@ pub fn decide_strategy(info: Option<&MediaInfo>, query: &StreamQuery) -> StreamS
             if info.direct_play {
                 return StreamStrategy::Direct;
             }
-            if can_remux_video(info) && copy_audio {
-                return StreamStrategy::Remux { copy_audio: true };
+            if can_remux_video(info) && !info.is_hdr() {
+                return StreamStrategy::Remux { copy_audio };
             }
             StreamStrategy::Transcode {
                 max_height: None,
@@ -371,6 +375,7 @@ pub fn build_ffmpeg_args(
         args.push(format!("{:.3}", ms as f64 / 1000.0).into());
     }
 
+    args.extend(["-protocol_whitelist".into(), "file,pipe".into()]);
     args.push("-i".into());
     args.push(path.as_os_str().to_os_string());
     args.push("-map".into());
@@ -486,10 +491,6 @@ pub fn build_ffmpeg_args(
 struct PipeStream {
     // Kept alive for the lifetime of the HTTP body; kill_on_drop terminates ffmpeg on disconnect.
     exit: Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send>>,
-    // Dropped after child so the temporary external subtitle file is removed once ffmpeg stops.
-    _temp_sub: Option<TempSubtitleGuard>,
-    // Released once the HTTP stream ends or disconnects, freeing the transcode slot.
-    _permit: Option<OwnedSemaphorePermit>,
     stdout: tokio::io::Chain<std::io::Cursor<Vec<u8>>, ChildStdout>,
     buf: Option<Vec<u8>>,
 }
@@ -670,16 +671,19 @@ async fn open_pipe(args: &[OsString], validate: bool)
     }
 }
 
+mod jobs;
+
 pub async fn stream_ffmpeg_pipe(
     path: &Path,
     method: &Method,
     strategy: StreamStrategy,
-    mut encoder: HwEncoder,
+    encoder: HwEncoder,
     info: Option<&MediaInfo>,
     start_ms: Option<u64>,
     burn_in: Option<&BurnInSubtitle>,
     temp_sub: Option<TempSubtitleGuard>,
     audio_track: Option<usize>,
+    session: Option<(&str, u64)>,
 ) -> Result<Response, StatusCode> {
     let strategy = cap_hdr_strategy(strategy, info);
     let mode_label = match strategy {
@@ -703,6 +707,28 @@ pub async fn stream_ffmpeg_pipe(
         return Ok(resp);
     }
 
+    let mut job = jobs::register(session)?;
+    let running = job.clone();
+    tokio::select! {
+        biased;
+        _ = jobs::cancelled(&mut job) => Err(StatusCode::CONFLICT),
+        result = start_pipe(path, strategy, encoder, info, start_ms, burn_in, temp_sub,
+                            audio_track, mode_label, running) => result,
+    }
+}
+
+async fn start_pipe(
+    path: &Path,
+    strategy: StreamStrategy,
+    mut encoder: HwEncoder,
+    info: Option<&MediaInfo>,
+    start_ms: Option<u64>,
+    burn_in: Option<&BurnInSubtitle>,
+    temp_sub: Option<TempSubtitleGuard>,
+    audio_track: Option<usize>,
+    mode_label: &'static str,
+    mut job: jobs::Job,
+) -> Result<Response, StatusCode> {
     let permit = if matches!(strategy, StreamStrategy::Transcode { .. }) {
         let sem = Arc::clone(transcode_semaphore());
         Some(
@@ -725,7 +751,22 @@ pub async fn stream_ffmpeg_pipe(
     let mut args = make_args(encoder);
     let mut pipe = None;
     let mut full_qsv = false;
-    if matches!(strategy, StreamStrategy::Transcode { .. }) && encoder != HwEncoder::Libx264 {
+    static OPENCL_UNAVAILABLE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if info.and_then(|m| m.color_transfer.as_deref()) == Some("smpte2084")
+        && !OPENCL_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        if let Some(gpu) = pipeline::opencl_args(&args) {
+            match open_pipe(&gpu, true).await {
+                Ok(opened) => pipe = Some(opened),
+                Err(err) => {
+                    OPENCL_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("OpenCL tone mapping unavailable, caching CPU fallback: {err}");
+                }
+            }
+        }
+    }
+    if pipe.is_none() && matches!(strategy, StreamStrategy::Transcode { .. }) && encoder != HwEncoder::Libx264 {
         let mut pending_qsv_failure: Option<(qsv_cache::QsvDecodeKey, String)> = None;
         if encoder == HwEncoder::Qsv && burn_in.is_none() {
             if let Some((gpu, decoder)) =
@@ -794,13 +835,27 @@ pub async fn stream_ffmpeg_pipe(
         Some(pipe) => pipe,
         None => open_pipe(&args, false).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     };
+    // Supervise independently so a stalled HTTP reader cannot hold a cancelled slot.
+    let (mut done, exit) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let status = tokio::select! {
+            _ = jobs::cancelled(&mut job) => None,
+            _ = done.closed() => None,
+            status = child.wait() => Some(status),
+        };
+        if let Some(status) = status {
+            let _ = done.send(status);
+        } else {
+            let _ = child.kill().await;
+        }
+        drop(temp_sub);
+        drop(permit);
+    });
     let stream = PipeStream {
         exit: Box::pin(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-                .await.map_err(std::io::Error::other)?
+            tokio::time::timeout(std::time::Duration::from_secs(5), exit)
+                .await.map_err(std::io::Error::other)?.map_err(std::io::Error::other)?
         }),
-        _temp_sub: temp_sub,
-        _permit: permit,
         stdout: std::io::Cursor::new(prefix).chain(stdout),
         buf: None,
     };
@@ -948,6 +1003,17 @@ mod tests {
         assert_eq!(parse_max_transcodes(Some("0")), DEFAULT_MAX_TRANSCODES);
         assert_eq!(parse_max_transcodes(Some("99")), DEFAULT_MAX_TRANSCODES);
         assert_eq!(parse_max_transcodes(Some("4")), 4);
+    }
+
+    #[test]
+    fn auto_strategy_remuxes_compatible_video_with_incompatible_audio() {
+        for (codec, audio) in [("h264", "dts"), ("hevc", "truehd"), ("h264", "flac")] {
+            let info = sample_media("matroska,webm", Some(codec), None, Some("yuv420p"), Some(1080), Some(audio), false);
+            assert_eq!(
+                decide_strategy(Some(&info), &StreamQuery::default()),
+                StreamStrategy::Remux { copy_audio: false }
+            );
+        }
     }
 
     #[tokio::test]

@@ -72,8 +72,15 @@
     nowThumbFallback: document.getElementById("now-thumb-fallback"),
     nowTitle: document.getElementById("now-title"),
     nowMetaLine: document.getElementById("now-meta-line"),
+    cast: document.getElementById("wp-cast"),
+    castDialog: document.getElementById("cast-dialog"),
+    castTv: document.getElementById("cast-tv"),
+    castInfo: document.getElementById("cast-info"),
+    castOther: document.getElementById("cast-other"),
+    castFeedback: document.getElementById("cast-feedback"),
     wpStage: document.getElementById("wp-stage"),
     wpVideo: document.getElementById("wp-video"),
+    wpSubtitles: document.getElementById("wp-subtitles"),
     wpSyncBadge: document.getElementById("wp-sync-badge"),
     wpMute: document.getElementById("wp-mute"),
     wpVolume: document.getElementById("wp-volume"),
@@ -165,6 +172,12 @@
   }
 
   function updateConnBadge(serverStatus) {
+    const ready = state.wsConnected && state.playback.player_connected;
+    el.cast.classList.toggle("connected", ready);
+    el.castTv.disabled = !ready;
+    el.castInfo.textContent = ready
+      ? "WabooCast conectado. El vídeo seguirá en las TV vinculadas y se cerrará en este dispositivo."
+      : "Abre WabooCast en Wanbo u otra Android TV. Si aún no está vinculada, introduce el PIN de este PC.";
     if (serverStatus === "reconnecting" || (!state.wsConnected && state.token)) {
       el.connBadge.className = "conn-indicator status-reconnecting";
       el.connText.textContent = "Reconectando...";
@@ -275,7 +288,15 @@
     el.pinInput.focus();
   }
 
+  async function browserTicket(resource) {
+    const response = await apiFetch("/api/auth/ticket/" + encodeURIComponent(resource), { method: "POST" });
+    if (!response.ok) throw new Error("Ticket unavailable");
+    return response.text();
+  }
+
+  let socketAttempt = 0;
   function closeSocket() {
+    socketAttempt++;
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
     state.wsConnected = false;
@@ -294,12 +315,21 @@
     }
   }
 
-  function connectSocket() {
+  async function connectSocket() {
     if (!state.token) return;
     closeSocket();
     updateConnBadge("reconnecting");
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
-    const url = proto + location.host + "/ws?token=" + encodeURIComponent(state.token);
+    const attempt = socketAttempt;
+    let ticket;
+    try {
+      ticket = await browserTicket("ws");
+    } catch {
+      if (state.token && socketAttempt === attempt) state.reconnectTimer = setTimeout(connectSocket, 3000);
+      return;
+    }
+    if (attempt !== socketAttempt || !state.token) return;
+    const url = proto + location.host + "/ws?token=" + encodeURIComponent(ticket);
     const ws = new WebSocket(url);
     state.ws = ws;
 
@@ -323,8 +353,12 @@
       // onclose handles reconnect backoff.
     };
 
-    ws.onclose = async () => {
+    ws.onclose = async (event) => {
       if (state.ws !== ws) return;
+      if (event.code === 4001) {
+        showStoppedServer();
+        return;
+      }
       state.ws = null;
       state.wsConnected = false;
       if (!state.token) {
@@ -478,6 +512,12 @@
   }
 
   function applyPlaybackState(playback) {
+    if (wp.active && !state.playback.player_connected && playback.player_connected &&
+        wp.itemId && wp.itemId === state.queue.current_id && !el.wpVideo.ended &&
+        el.wpVideo.readyState >= 1 && wpCurrentPositionMs() > 0) {
+      wp.handoff = { id: wp.itemId, until: performance.now() + 12000 };
+    }
+    if (!playback.player_connected) wp.handoff = null;
     if (wp.active && !playback.player_connected && wp.itemId === state.queue.current_id) {
       playback = {
         ...playback, playing: !el.wpVideo.paused, buffering: false,
@@ -679,6 +719,7 @@
     if (document.activeElement !== el.volumeSlider) {
       el.volumeSlider.value = String(vol);
     }
+    el.volumeSlider.closest(".volume-control").hidden = wp.active && !state.playback.player_connected;
     el.volumeValue.textContent = vol + "%";
     const muted = vol === 0;
     el.btnMute.setAttribute("aria-pressed", String(muted));
@@ -890,7 +931,7 @@
     preferLanguage(getCurrentItem()?.id);
   });
   function details(sub) {
-    return [sub.format.toUpperCase(),sub.language?.toUpperCase(),sub.entries + " entradas",
+    return [sub.format.toUpperCase(),sub.language?.toUpperCase(),sub.entries + (sub.entries === 1 ? " entrada" : " entradas"),
       sub.sparse ? "Puntual / forzada" : "",sub.complex_ass ? "ASS complejo" : ""].filter(Boolean).join(" · ");
   }
   document.getElementById("sub-adjust").addEventListener("click", async () => {
@@ -914,7 +955,7 @@
     el.btnSubEnabled.setAttribute("aria-pressed", String(isEnabled));
     el.btnSubEnabled.textContent = isEnabled ? "Activos: Sí" : "Activos: No";
     el.btnSubBurnIn.setAttribute("aria-pressed", String(Boolean(sel.burn_in)));
-    el.btnSubBurnIn.textContent = sel.burn_in ? "Burn-in: Sí" : "Burn-in: No";
+    el.btnSubBurnIn.textContent = sel.burn_in ? "Incrustar: Sí" : "Incrustar: No";
 
     const currentItem = getCurrentItem();
     const tracks = tracksFor(currentItem?.id);
@@ -993,6 +1034,7 @@
       info.className = "sub-item-info";
       const name = document.createElement("span");
       name.className = "sub-item-name";
+      name.title = sub.label;
       name.textContent = sub.label;
       info.appendChild(name);
 
@@ -1025,7 +1067,8 @@
       delBtn.type = "button";
       delBtn.className = "btn btn-danger-text btn-sm";
       delBtn.setAttribute("aria-label", "Eliminar subtítulo " + sub.label);
-      delBtn.textContent = "Eliminar";
+      delBtn.title = "Eliminar subt\u00edtulo";
+      delBtn.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7"/></svg>';
       delBtn.addEventListener("click", () => deleteExternalSubtitle(sub.id, sub.label));
       actions.appendChild(delBtn);
 
@@ -1163,7 +1206,35 @@
     }
   });
 
+  const isServerPC = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  if (isServerPC) {
+    el.logoutBtn.textContent = "Cerrar servidor";
+    el.logoutBtn.setAttribute("aria-label", "Cerrar servidor y desconectar todos los dispositivos");
+  }
+
+  function showStoppedServer() {
+    handleUnauthorized("");
+    el.qrDialog.close();
+    el.pairScreen.querySelector("h2").textContent = "Servidor cerrado";
+    document.getElementById("pair-help").textContent = "Abre WabooCast en el PC y recarga esta ventana para volver a conectar.";
+    el.pairScreen.querySelector("form").hidden = true;
+  }
+
   el.logoutBtn.addEventListener("click", async () => {
+    if (isServerPC) {
+      if (!window.confirm("¿Cerrar WabooCast en el PC? Se detendrá la reproducción y se desconectarán todos los dispositivos.")) return;
+      el.logoutBtn.disabled = true;
+      try {
+        const response = await apiFetch("/api/shutdown", { method: "POST", headers: { "X-Waboo-Shutdown": "confirmed" } });
+        if (!response.ok) throw new Error();
+        showStoppedServer();
+      } catch {
+        if (state.token) showToast("No se pudo cerrar el servidor.", "error");
+      } finally {
+        el.logoutBtn.disabled = false;
+      }
+      return;
+    }
     const token = state.token;
     el.logoutBtn.disabled = true;
     try {
@@ -1265,10 +1336,12 @@
   });
 
   el.btnPrev.addEventListener("click", () => {
+    cancelPendingSeek();
     sendWsOrHttp({ type: "prev" }, () => apiFetch("/api/queue/prev", { method: "POST" }));
   });
 
   el.btnNext.addEventListener("click", () => {
+    cancelPendingSeek();
     sendWsOrHttp({ type: "next" }, () => apiFetch("/api/queue/next", { method: "POST" }));
   });
 
@@ -1276,12 +1349,30 @@
     sendPlaybackCommand({ type: "playback_toggle" });
   });
 
+  let pendingSeekDeltaMs = 0;
+  let pendingSeekTimer = null;
+  function cancelPendingSeek() {
+    clearTimeout(pendingSeekTimer);
+    pendingSeekTimer = null;
+    pendingSeekDeltaMs = 0;
+  }
+  function queueRelativeSeek(deltaMs) {
+    pendingSeekDeltaMs += deltaMs;
+    clearTimeout(pendingSeekTimer);
+    pendingSeekTimer = setTimeout(() => {
+      const total = pendingSeekDeltaMs;
+      pendingSeekDeltaMs = 0;
+      pendingSeekTimer = null;
+      if (total !== 0) sendPlaybackCommand({ type: "seek_relative", delta_ms: total });
+    }, 180);
+  }
+
   el.btnSeekBack.addEventListener("click", () => {
-    sendPlaybackCommand({ type: "seek_relative", delta_ms: -3000 });
+    queueRelativeSeek(-3000);
   });
 
   el.btnSeekFwd.addEventListener("click", () => {
-    sendPlaybackCommand({ type: "seek_relative", delta_ms: 3000 });
+    queueRelativeSeek(3000);
   });
 
   el.btnSpeed.addEventListener("click", () => {
@@ -1316,6 +1407,7 @@
   el.seekSlider.addEventListener("blur", endScrub);
 
   el.seekSlider.addEventListener("change", () => {
+    cancelPendingSeek();
     const targetMs = Math.max(0, Math.round(Number(el.seekSlider.value)));
     endScrub();
     state.localPositionMs = targetMs;
@@ -1599,6 +1691,7 @@
   // --- Watch Party synchronized local player ---
   const wp = {
     active: false,
+    handoff: null,
     streamKey: "",
     subKey: "",
     subBlobUrl: null,
@@ -1627,7 +1720,11 @@
     wp.subRequest?.abort();
     wp.subRequest = null;
     wp.retrySubsAt = 0;
-    el.wpVideo.querySelectorAll("track").forEach((tr) => tr.remove());
+    el.wpVideo.querySelectorAll("track").forEach((tr) => {
+      tr.track.removeEventListener("cuechange", wpRenderSubtitles);
+      tr.remove();
+    });
+    el.wpSubtitles.replaceChildren();
     if (wp.subBlobUrl) {
       URL.revokeObjectURL(wp.subBlobUrl);
       wp.subBlobUrl = null;
@@ -1712,6 +1809,34 @@
     return ["WEBVTT", "", ...(rules.length ? ["STYLE", ...rules, ""] : []), ...cues].join("\n");
   }
 
+  function wpRenderSubtitles() {
+    const track = el.wpVideo.querySelector("track")?.track;
+    el.wpSubtitles.replaceChildren();
+    if (!track) return;
+    const full = document.fullscreenElement === el.wpStage;
+    track.mode = full ? "hidden" : "showing";
+    if (!full) return;
+    const rows = new Map();
+    for (const cue of track.activeCues || []) {
+      const position = cue.line === 0 ? "top" : cue.line === 50 ? "middle" : "bottom";
+      if (!rows.has(position)) {
+        const row = document.createElement("div");
+        row.className = position;
+        rows.set(position, row);
+        el.wpSubtitles.append(row);
+      }
+      const line = document.createElement("div");
+      line.style.textAlign = cue.align;
+      const text = cue.getCueAsHTML();
+      for (const span of text.querySelectorAll("[class]")) {
+        if (/^c[0-9a-f]{6}$/i.test(span.className)) span.style.color = "#" + span.className.slice(1);
+        span.removeAttribute("class");
+      }
+      line.append(text);
+      rows.get(position).append(line);
+    }
+  }
+
   async function wpLoadSidecarSubtitles() {
     const sub = state.subtitleState;
     const item = getCurrentItem();
@@ -1763,9 +1888,8 @@
         }
       }, { once: true });
       el.wpVideo.appendChild(track);
-      if (el.wpVideo.textTracks && el.wpVideo.textTracks[0]) {
-        el.wpVideo.textTracks[0].mode = "showing";
-      }
+      track.track.addEventListener("cuechange", wpRenderSubtitles);
+      wpRenderSubtitles();
     } catch {
       if (!request.signal.aborted) wp.retrySubsAt = performance.now() + 5000;
     } finally {
@@ -1779,7 +1903,7 @@
     const burnIn = Boolean(sub.enabled && sub.burn_in && sub.source &&
       (sub.source.kind === "external" || sub.source.media_id === item.id));
     const params = new URLSearchParams();
-    params.set("token", state.token);
+
     if (audioTrack > 0) params.set("audio_track", String(audioTrack));
     if (burnIn) {
       params.set("burn_in", "true");
@@ -1812,11 +1936,14 @@
     };
   }
 
-  function wpLoadStream(item, startMs, forceTranscode = false) {
+  async function wpLoadStream(item, startMs, forceTranscode = false) {
+    const request = wp.loadRequest = {};
     el.wpVideo.onloadedmetadata = null;
-    const resumeLocal = !state.playback.player_connected && state.playback.playing && wp.active;
+
     wp.itemId = item?.id ?? null;
     if (!item || !state.token) {
+      wp.loading = false;
+      if (document.fullscreenElement === el.wpStage) document.exitFullscreen().catch(() => {});
       el.wpVideo.pause();
       el.wpVideo.removeAttribute("src");
       el.wpVideo.load();
@@ -1831,7 +1958,21 @@
     wp.segmentStartMs = spec.segmentStartMs;
     wp.forceTranscode = forceTranscode;
     wp.lastHardSeekAt = performance.now();
-    el.wpVideo.src = spec.url;
+    el.wpVideo.pause();
+    wp.loading = true;
+    try {
+      const ticket = await browserTicket(item.id);
+      if (request !== wp.loadRequest) return;
+      el.wpVideo.src = spec.url + "&token=" + encodeURIComponent(ticket);
+    } catch {
+      if (request === wp.loadRequest) {
+        wp.streamKey = "";
+        wpSetBadge("No se pudo autorizar el v\u00eddeo", true);
+      }
+      return;
+    } finally {
+      if (request === wp.loadRequest) wp.loading = false;
+    }
     el.wpVideo.load();
     if (!spec.serverSeek && startMs > 500) {
       const targetSec = startMs / 1000;
@@ -1844,7 +1985,7 @@
     if (!state.playback.player_connected) {
       el.wpVideo.playbackRate = state.playback.speed || 1;
       state.localPositionMs = startMs;
-      if (resumeLocal) el.wpVideo.play().catch(() => wpSetBadge("Pulsa reproducir", true));
+      if (state.playback.playing) el.wpVideo.play().catch(() => wpSetBadge("Pulsa reproducir", true));
     }
     wpLoadSidecarSubtitles();
   }
@@ -1869,6 +2010,37 @@
     return base + elapsed * (pb.speed || 1.0);
   }
 
+  // The connection announcement can precede Android's first media report.
+  function wpAwaitHandoff(item, pb) {
+    const transfer = wp.handoff;
+    if (!transfer) return false;
+    if (!pb.player_connected || transfer.id !== item.id || performance.now() >= transfer.until) {
+      wp.handoff = null;
+      if (transfer.tvOnly) showToast("No se pudo confirmar la transferencia a Android TV.", "error");
+      return false;
+    }
+    if (pb.current_id === item.id && !pb.buffering && state.ws?.readyState === WebSocket.OPEN) {
+      if (transfer.position == null) {
+        transfer.previousReport = pb;
+        transfer.position = wpCurrentPositionMs();
+        transfer.playing = !el.wpVideo.paused;
+        el.wpVideo.pause();
+        sendPlaybackCommand({ type: "seek", position_ms: transfer.position });
+        sendPlaybackCommand({ type: transfer.playing ? "playback_resume" : "playback_pause" });
+      } else if ((!transfer.tvOnly || transfer.previousReport !== pb) && Math.abs(pb.position_ms - transfer.position) < 1500 && pb.playing === transfer.playing) {
+        wp.handoff = null;
+        if (transfer.tvOnly) {
+          setWatchPartyActive(false);
+          showToast("Reproducción transferida a Android TV", "success");
+          return true;
+        }
+        return false;
+      }
+    }
+    wpSetBadge("Sincronizando con Wanbo…", true);
+    return true;
+  }
+
   function wpSync() {
     if (!wp.active) return;
     const item = getCurrentItem();
@@ -1876,6 +2048,7 @@
 
     const pb = state.playback;
     if (pb.player_connected && !state.wsConnected) return;
+    if (wpAwaitHandoff(item, pb)) return;
     if (pb.player_connected && pb.current_id && pb.current_id !== item.id) {
       el.wpVideo.pause();
       wpSetBadge("Esperando el nuevo episodio", true);
@@ -1889,12 +2062,17 @@
       wpLoadStream(item, pb.player_connected ? getEstimatedWanboMs() : (changed ? 0 : wpCurrentPositionMs()), wp.forceTranscode);
     }
 
+    if (wp.loading) return;
     if (el.wpVideo.error) {
       wpSetBadge("Error al reproducir en el PC", true);
       return;
     }
     if (!pb.player_connected) {
-      wpSetBadge("Solo local (Wanbo desconectado)");
+      if (el.wpVideo.paused && state.playback.playing && el.wpVideo.readyState >= 2) {
+        wpSetBadge("Pulsa reproducir", true);
+      } else {
+        wpSetBadge("PC");
+      }
       if (!el.wpVideo.paused) {
         state.localPositionMs = wpCurrentPositionMs();
         state.lastSyncPerfMs = performance.now();
@@ -1906,12 +2084,12 @@
     const baseSpeed = pb.speed || 1.0;
     if (pb.buffering) {
       if (!el.wpVideo.paused) el.wpVideo.pause();
-      wpSetBadge("Esperando a Wanbo…", true);
+      wpSetBadge("Sincronizando subtítulos…", true);
       return;
     }
     if (!pb.playing && !el.wpVideo.paused) el.wpVideo.pause();
     if (el.wpVideo.readyState < 2 || el.wpVideo.seeking) {
-      wpSetBadge("Cargando en el PC", true);
+      wpSetBadge("Cargando vídeo", true);
       return;
     }
     if (!pb.playing) {
@@ -2004,14 +2182,21 @@
 
   function setWatchPartyActive(active) {
     if (wp.active === active) return;
+    wp.handoff = null;
+    el.castDialog.close();
     wp.active = active;
     el.btnWatchParty.setAttribute("aria-pressed", String(active));
     el.wpStage.hidden = !active;
+    document.getElementById("now-playing-heading").textContent = active ? "Watch Party" : "Reproductor";
+    updateWpVolumeUi();
+    renderPlaybackControls();
     if (active) {
       wp.forceTranscode = false;
+      if (!state.playback.player_connected && getCurrentItem()) state.playback.playing = true;
       wpRefreshStreamOrSubs();
+      renderPlaybackControls();
       wp.timer = setInterval(wpSync, 500);
-      showToast(state.playback.player_connected ? "Watch Party sincronizado con Wanbo." : "Watch Party en modo local.", "success");
+      showToast(state.playback.player_connected ? "Watch Party activado." : "Watch Party en modo local.", "success");
     } else {
       clearInterval(wp.timer);
       wp.timer = null;
@@ -2024,6 +2209,39 @@
       }
     }
   }
+
+  el.cast.addEventListener("click", () => {
+    updateConnBadge();
+    el.castFeedback.textContent = "Busca receptores compatibles con tu navegador.";
+    el.castDialog.showModal();
+  });
+  el.castTv.addEventListener("click", () => {
+    if (!state.wsConnected || !state.playback.player_connected) return;
+    if (wp.loading || el.wpVideo.readyState < 1 || wp.handoff) {
+      el.castFeedback.textContent = "Espera a que termine la sincronización.";
+      return;
+    }
+    el.castDialog.close();
+    wp.handoff = { id: wp.itemId, until: performance.now() + 12000, tvOnly: true };
+    wpSync();
+  });
+  el.castOther.addEventListener("click", async () => {
+    try {
+      if (el.wpVideo.webkitShowPlaybackTargetPicker) {
+        el.wpVideo.webkitShowPlaybackTargetPicker();
+      } else if (el.wpVideo.remote?.prompt) {
+        await el.wpVideo.remote.prompt();
+      } else {
+        el.castFeedback.textContent = "Usa la opción de transmitir la pestaña en el menú del navegador.";
+        return;
+      }
+      el.castDialog.close();
+    } catch (error) {
+      if (error.name !== "NotAllowedError" && error.name !== "AbortError") {
+        el.castFeedback.textContent = "No hay receptores disponibles. Prueba a transmitir la pestaña desde el navegador.";
+      }
+    }
+  });
 
   el.btnWatchParty.addEventListener("click", () => setWatchPartyActive(!wp.active));
 
@@ -2058,10 +2276,12 @@
   function updateWpVolumeUi() {
     const vol = el.wpVideo.muted ? 0 : Math.round(el.wpVideo.volume * 100);
     el.wpVolume.value = String(vol);
-    el.wpMute.textContent = vol === 0 ? "PC: Silencio" : "PC: " + vol + "%";
+    document.getElementById("wp-level").textContent = vol + "%";
+    el.wpMute.title = vol === 0 ? "Activar audio local" : "Silenciar audio local";
     el.wpMute.setAttribute("aria-pressed", String(vol === 0));
   }
 
+  el.wpVideo.addEventListener("volumechange", updateWpVolumeUi);
   el.wpVolume.addEventListener("input", () => {
     const v = Math.max(0, Math.min(100, Number(el.wpVolume.value)));
     el.wpVideo.muted = v === 0;
@@ -2080,13 +2300,90 @@
     updateWpVolumeUi();
   });
 
+  // Move the existing controls into the fullscreen subtree, preserving listeners.
+  const wpBar = el.wpStage.querySelector(".wp-bar");
+  new ResizeObserver(() => {
+    el.wpSubtitles.style.setProperty("--controls-height", wpBar.offsetHeight + "px");
+  }).observe(wpBar);
+  const wpHeading = el.wpStage.querySelector(".wp-heading");
+  const fullscreenParts = [
+    [el.nowTitle, wpHeading.querySelector(".wp-caption")],
+    [el.wpSyncBadge, wpHeading],
+    [el.seekSlider.closest(".timeline-block"), wpBar],
+    [el.btnPlayPause.closest(".transport-cluster"), wpBar],
+    [el.btnSpeed, wpBar],
+  ].map(([node, host]) => {
+    const anchor = document.createComment("docked");
+    node.before(anchor);
+    return { node, host, anchor };
+  });
+
+  let hidePartyControls;
+  function showPartyControls() {
+    clearTimeout(hidePartyControls);
+    el.wpStage.classList.remove("wp-idle");
+    if (document.fullscreenElement !== el.wpStage || el.wpVideo.paused) return;
+    hidePartyControls = setTimeout(() => {
+      if (!el.wpVideo.paused && !state.isScrubbing && !wpBar.querySelector(":focus-visible, :active")) {
+        el.wpStage.classList.add("wp-idle");
+      }
+    }, 2800);
+  }
+  for (const event of ["pointermove", "pointerdown", "pointerup", "focusin", "keydown"]) {
+    el.wpStage.addEventListener(event, showPartyControls);
+  }
+  for (const event of ["playing", "pause", "ended", "error"]) {
+    el.wpVideo.addEventListener(event, showPartyControls);
+  }
+  el.wpVideo.addEventListener("click", event => {
+    if (event.pointerType === "touch" && document.fullscreenElement === el.wpStage && !el.wpVideo.paused) {
+      showPartyControls();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  document.addEventListener("keydown", event => {
+    if (document.fullscreenElement !== el.wpStage || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.target instanceof HTMLInputElement && event.key.startsWith("Arrow")) return;
+    const key = event.key.toLowerCase();
+    if (key === " " && event.target instanceof HTMLButtonElement && event.target.matches(":focus-visible")) return;
+    const action = { " ": el.btnPlayPause, k: el.btnPlayPause, arrowleft: el.btnSeekBack,
+      arrowright: el.btnSeekFwd, m: el.wpMute, f: el.wpFullscreen }[key];
+    if (!action) return;
+    event.preventDefault();
+    showPartyControls();
+    if (!event.repeat || key.startsWith("arrow")) action.click();
+  });
+
+  document.addEventListener("fullscreenchange", () => {
+    const full = document.fullscreenElement === el.wpStage;
+    wpRenderSubtitles();
+    for (const { node, host, anchor } of fullscreenParts) {
+      if (full) host.append(node);
+      else anchor.after(node);
+    }
+    if (full) {
+      el.wpStage.tabIndex = -1;
+      el.wpStage.focus({ preventScroll: true });
+    } else if (wp.active) {
+      el.wpFullscreen.focus({ preventScroll: true });
+    }
+    showPartyControls();
+    el.wpFullscreen.title = full ? "Salir de pantalla completa" : "Pantalla completa";
+    el.wpFullscreen.setAttribute("aria-label", el.wpFullscreen.title);
+    el.wpFullscreen.querySelector("path").setAttribute("d", full
+      ? "M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"
+      : "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5");
+  });
+
   el.wpFullscreen.addEventListener("click", () => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => showToast("No se pudo salir de pantalla completa", "error"));
-    } else if (el.wpVideo.requestFullscreen) {
-      el.wpVideo.requestFullscreen().catch(() => showToast("Pantalla completa no disponible", "error"));
+    } else if (el.wpStage.requestFullscreen) {
+      el.wpStage.requestFullscreen().catch(() => showToast("Pantalla completa no disponible", "error"));
     } else if (el.wpVideo.webkitEnterFullscreen) {
       el.wpVideo.webkitEnterFullscreen();
+    } else {
+      showToast("Pantalla completa no disponible", "error");
     }
   });
 
@@ -2150,8 +2447,8 @@
       });
       showToast(
         autoBurn
-          ? "Subtítulo ASS complejo cargado. Burn-in activado automáticamente."
-          : "Subtítulo cargado: " + lastUploaded.label,
+          ? "ASS cargado con incrustación automática."
+          : "Subtítulo cargado",
         "success"
       );
     }

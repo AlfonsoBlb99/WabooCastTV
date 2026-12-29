@@ -135,3 +135,27 @@ pub(crate) fn tune_fragments(args: &mut Vec<OsString>, strategy: StreamStrategy,
         );
     }
 }
+
+pub(super) fn opencl_args(args: &[OsString]) -> Option<Vec<OsString>> {
+    let pos = args.iter().position(|a| a == "-vf")? + 1;
+    let filter = args.get(pos)?.to_str()?;
+    if !filter.contains(HDR_TONEMAP_FILTER) {
+        return None;
+    }
+    let mut gpu = args.to_vec();
+    gpu[pos] = filter.replace(HDR_TONEMAP_FILTER,
+        "format=p010le,hwupload,tonemap_opencl=tonemap=hable:format=nv12:p=bt709:t=bt709:m=bt709,hwdownload,format=nv12,format=yuv420p").into();
+    gpu.splice(..0, ["-init_hw_device", "opencl=ocl", "-filter_hw_device", "ocl"].map(OsString::from));
+    Some(gpu)
+}
+
+#[test]
+fn opencl_keeps_scale_and_subtitles_and_cpu_fallback() {
+    let filter = format!("scale=-2:1080,{HDR_TONEMAP_FILTER},subtitles=test.srt");
+    let args = [OsString::from("-vf"), OsString::from(&filter)];
+    let gpu = opencl_args(&args).unwrap();
+    let updated = gpu.last().unwrap().to_str().unwrap();
+    assert!(updated.starts_with("scale=-2:1080,format=p010le,hwupload,tonemap_opencl"));
+    assert!(updated.ends_with(",subtitles=test.srt"));
+    assert_eq!(args[1], OsString::from(filter));
+}
